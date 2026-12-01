@@ -234,6 +234,12 @@ class Link:
                 st["x"], st["y"] = float(x), float(y)
             elif f.startswith("Pn:"):
                 st["pn"] = "".join(c for c in f[3:] if c in "XY")
+        if st["state"].startswith("Home") and st["x"] is not None:
+            # During a homing cycle FluidNC reports CoreXY *motor* positions (A = x+y,
+            # B = x-y), not x/y. Rig data 2026-12-01: A+B constant through $HY, A-B = 20
+            # (y = 10) through $HX. Convert so edges and the map stay in x/y.
+            a, b = st["x"], st["y"]
+            st["x"], st["y"] = (a + b) / 2, (a - b) / 2
         prev = self.st
         self.st = st
         if st["x"] is None:
