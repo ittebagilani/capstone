@@ -26,7 +26,10 @@ import time
 from collections import deque
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import asyncio
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
@@ -34,6 +37,9 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 import gantry
+from motion.fluidnc import FluidNCLink
+from motion.homing import Homer
+from motion.transport import TransportError
 
 ROOT = Path(__file__).resolve().parent.parent
 EDGE_LOG = ROOT / "logs" / "homing_edges.jsonl"
@@ -78,6 +84,11 @@ class Link:
         self.soft: dict[str, bool | None] = {"X": None, "Y": None}
         self.busy = ""                     # e.g. "$HY" while a homing cycle runs
         self.driver_faults: set[str] = set()   # axes whose TMC failed the boot test ($SS)
+        #: While the verified homing runs it owns the link: every incoming line is copied to
+        #: `tap`, the page's own `?` polling pauses (its replies would be read as the homing's),
+        #: and `stop_flag` is how STOP reaches it.
+        self.tap: queue.Queue | None = None
+        self.stop_flag = False
         self.seq = 0
         self.log: deque = deque(maxlen=300)    # (seq, t, text)
         self.edges: deque = deque(maxlen=500)  # dicts
@@ -184,7 +195,7 @@ class Link:
     def _poller(self) -> None:
         while True:
             time.sleep(POLL_S)
-            if not self.connected:
+            if not self.connected or self.tap is not None:
                 continue
             try:
                 self.write(b"?")
@@ -200,6 +211,8 @@ class Link:
         self.log.append((self.seq, time.time(), text))
 
     def _handle(self, line: str) -> None:
+        if self.tap is not None:
+            self.tap.put(line)
         if line.startswith("<") and line.endswith(">"):
             self._status(line)
             return
@@ -273,6 +286,8 @@ class Link:
     # ---- commands --------------------------------------------------------------------
     def command(self, line: str, timeout: float = 4.0) -> str:
         """Send one line, return FluidNC's `ok` / `error:n` / `ALARM:n`."""
+        if self.tap is not None:
+            raise HTTPException(409, "verified homing is running: wait, or press STOP")
         if not self.clock.acquire(timeout=1):
             raise HTTPException(409, f"busy ({self.busy or 'another command'})")
         try:
@@ -333,6 +348,77 @@ class Link:
         threading.Thread(target=run, daemon=True).start()
 
 
+class TapTransport:
+    """motion's LineTransport over the page's own connection, so the backend's homing code
+    (motion/homing.py) runs here unchanged while the lamps and the edge map stay live."""
+
+    def __init__(self, link: "Link"):
+        self.link = link
+
+    async def open(self) -> None:
+        deadline = time.monotonic() + 45
+        while not self.link.connected:            # after a FluidNC reboot: wait for reconnect
+            if time.monotonic() > deadline:
+                raise TransportError("FluidNC did not reconnect")
+            await asyncio.sleep(0.3)
+        await asyncio.sleep(2.0)                  # let the page's boot check ($SS) finish
+        self.link.tap = queue.Queue()
+
+    async def close(self) -> None:
+        self.link.tap = None
+
+    async def write_line(self, line: str) -> None:
+        if self.link.tap is None:
+            raise TransportError("link not open")
+        data = b"?" if line == "?" else line.encode() + b"\n"   # `?` is real-time: no newline
+        try:
+            self.link.write(data)
+        except HTTPException as exc:
+            raise TransportError(str(exc.detail))
+
+    async def read_line(self, timeout: float) -> str:
+        q = self.link.tap
+        if q is None:
+            raise TransportError("link not open")
+        try:
+            return await asyncio.to_thread(q.get, True, timeout)
+        except queue.Empty:
+            raise asyncio.TimeoutError from None
+
+
+def run_verified_home(lk: "Link") -> None:
+    if lk.busy:
+        raise HTTPException(409, f"already running {lk.busy}")
+    lk.busy, lk.stop_flag = "verified home", False
+
+    async def go():
+        fl = FluidNCLink(TapTransport(lk))
+        await fl.open()
+        try:
+            return await Homer(fl, on_event=lambda m: lk.note(f"[home] {m}"),
+                               should_stop=lambda: lk.stop_flag).home_all()
+        finally:
+            await fl.close()
+
+    def thread():
+        t0 = time.monotonic()
+        try:
+            res = asyncio.run(go())
+            lk.homed_axes = {"X", "Y"}
+            lk.soft = {"X": True, "Y": True}
+            lk.note(f"[home] DONE in {time.monotonic() - t0:.0f} s. Switch at 0 within "
+                    + ", ".join(f"{a} {v:+.2f} mm" for a, v in res.items()))
+        except Exception as exc:
+            lk.homed_axes.clear()
+            lk.soft = {"X": None, "Y": None}
+            lk.note(f"[home] FAILED after {time.monotonic() - t0:.0f} s: {exc}")
+        finally:
+            lk.tap = None
+            lk.busy = ""
+
+    threading.Thread(target=thread, daemon=True).start()
+
+
 link: Link
 app = FastAPI()
 
@@ -366,6 +452,9 @@ def hold_distance(sx: int, sy: int) -> tuple[float, float]:
 def api_cmd(c: Cmd):
     k = c.kind
     feed = max(10.0, min(c.feed, 3000.0))
+    if k == "verified_home":
+        run_verified_home(link)
+        return {"ok": True, "note": "verified homing started: watch the console"}
     if k in ("$H", "$HX", "$HY"):
         link.home(k)
         return {"ok": True, "note": f"{k} started"}
@@ -384,6 +473,7 @@ def api_cmd(c: Cmd):
         link.write(b"\x85")
         return {"ok": True}
     if k == "stop":
+        link.stop_flag = True
         link.write(b"\x85")
         link.write(b"\x18")
         link.homed_axes.clear()
@@ -494,11 +584,14 @@ svg{width:100%;height:auto;display:block;background:var(--bg);border-radius:8px}
 
  <div class="card"><b>Home</b>
   <div class="row" style="margin-top:8px">
-   <button class="pri" onclick="cmd('$H')">Home all ($H)</button>
-   <button onclick="cmd('$HY')">Y only</button><button onclick="cmd('$HX')">X only</button>
+   <button class="pri" onclick="cmd('verified_home')">Home (verified, sketch logic)</button>
   </div>
-  <div class="mute" style="margin-top:6px">$H homes Y then X. Y-only / X-only home one axis so you can see which one fails.
-   Watch the lamps: each should turn on as its axis reaches the switch, then off after the pull-off.</div>
+  <div class="mute" style="margin-top:6px">Y then X like Alex's sketch: step in, stop and re-read the switch, back off until it opens,
+   re-approach to prove it's real (false triggers are skipped), then FluidNC zeroes from 2 mm away and the zero is checked. Progress in the console. About 1–2 min.</div>
+  <div class="row" style="margin-top:10px"><span class="mute">FluidNC's own:</span>
+   <button onclick="cmd('$H')">$H</button>
+   <button onclick="cmd('$HY')">$HY</button><button onclick="cmd('$HX')">$HX</button>
+  </div>
   <div class="row" style="margin-top:8px">
    <button onclick="cmd('unlock')">Unlock ($X)</button><button onclick="cmd('hold')">Feed hold</button>
    <button onclick="cmd('resume')">Resume</button><button onclick="cmd('reset')">Reset</button>

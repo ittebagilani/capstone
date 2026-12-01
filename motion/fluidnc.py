@@ -189,37 +189,37 @@ class FluidNCLink:
                 out["pn"] = f[3:]
         return out
 
-    async def home(self) -> None:
-        """`$H` once per session before the first move: machine coordinates are meaningless
-        until then. Skipped when FluidNC is already Idle (homed this power-on, e.g. only the
-        backend restarted): the position is still valid and re-homing from the park spot is
-        what kept failing.
+    async def home(self) -> dict:
+        """Home Y then X with the sketch's verified procedure (motion/homing.py), every time.
 
-        Never moves the head before homing. Rig, 2026-11-30: a move-off step to X 30 put the
-        head where the carriage magnet misses the Y reed (each reed only sees the magnet near
-        one position of the *other* axis), so Y homing never triggered and ran into the frame.
-        A switch reading closed before homing is treated as FluidNC's frozen post-failure
-        state: restart FluidNC (no motion) to clear it. No automatic retry on failure.
+        No longer skipped when FluidNC is Idle: unlocking (`$X`, as the bench pages do to jog)
+        also leaves it Idle, at a position that was never homed. The old skip existed because
+        re-homing from the park spot kept failing with plain `$H`; the verified procedure
+        starts from a closed switch the way the sketch did (back off until open first).
+
+        Never moves the other axis first. Rig, 2026-11-30: a move-off step to X 30 put the
+        head where the carriage magnet misses the Y reed, so Y homing ran into the frame.
         """
-        rep = await self.report()
-        if rep["state"] == "Idle":
-            log.info("already homed (Idle at X%.1f Y%.1f): skipping homing", *rep["mpos"])
-            return
-        if rep["pn"]:
-            log.warning("switches %s read closed before homing: restarting FluidNC to clear a stale reading",
-                        rep["pn"])
-            await self.restart()
+        from motion.homing import Homer  # homing imports this module
+
+        return await Homer(self).home_all()
+
+    async def home_axis(self, axis: str) -> None:
+        """FluidNC's own `$H<axis>`. Used by motion/homing.py for the final zero only, from
+        ~2 mm outside a switch the Pi has already verified."""
+        line = f"$H{axis}"
         async with self._lock:
-            await self.transport.write_line("$H")
+            await self.transport.write_line(line)
             # FluidNC only answers `ok` once the homing cycle has finished, which is far
-            # longer than a normal line ack — a 5s ack timeout would fail every time.
-            await self._await_ok("$H", timeout=self.config.home_timeout_s)
+            # longer than a normal line ack: a 5 s ack timeout would fail every time.
+            await self._await_ok(line, timeout=self.config.home_timeout_s)
         await self._wait_homed()
 
     async def _wait_homed(self) -> None:
-        """Poll until Idle after `$H`. While the homing cycle runs, a status query can go
-        unanswered for several seconds (seen on the rig over WiFi, 2026-11-30): that means
-        busy, not failed. Only an alarm or home_timeout_s is a failure."""
+        """Poll until the homing cycle has ended. Idle, or Alarm after a single-axis `$H<axis>`
+        (FluidNC stays locked until every axis is homed; a *failed* cycle answers `ALARM:n`
+        instead of `ok`, which _await_ok already raised). A status query can go unanswered
+        for seconds while homing runs (WiFi, 2026-11-30): that means busy, not failed."""
         deadline = asyncio.get_running_loop().time() + self.config.home_timeout_s
         while True:
             try:
@@ -228,7 +228,7 @@ class FluidNCLink:
                 if exc.code != "gantry_timeout":
                     raise
                 state = None  # no reply yet: homing still running
-            if state == "Idle":
+            if state in ("Idle", "Alarm"):
                 return
             if state in HALTED_STATES:
                 raise GantryError(f"homing ended in {state}", "limit_switch_fault")
