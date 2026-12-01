@@ -56,7 +56,7 @@ axes:
     motor0:
       limit_neg_pin: gpio.22:low:pu    # X reed switch, active LOW, internal pull-up
       hard_limits: false
-      pulloff_mm: 5                    # X only: lets the head reach X 5 (home-side graveyard). Y needs 10.
+      pulloff_mm: 5                    # 8 and 10/15 combos failed more often (2026-11-30); see README
       tmc_5160:
         cs_pin: gpio.14
         spi_index: -1                  # independent CS, not daisy-chained
@@ -83,7 +83,7 @@ axes:
     homing:
       cycle: 1
       positive_direction: false
-      mpos_mm: 10             # position after the 10 mm pull-off, so 0 = switch trigger point, the zero Alex measured from
+      mpos_mm: 10             # = pulloff_mm, so 0 = switch trigger point (also the soft-limit minimum)
       seek_mm_per_min: 1800
       feed_mm_per_min: 125
       settle_ms: 200

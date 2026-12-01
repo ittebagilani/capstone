@@ -21,6 +21,11 @@ from backend.inference import board_to_squares, infer_move
 CONFIDENCE_THRESHOLD = 0.90  # provisional — tune after CNN training (INTERFACES.md §7)
 MAX_SCAN_ATTEMPTS = 3
 SCAN_RETRY_DELAY_S = 0.3
+#: How long an exact-match check (board restored / robot move landed / game start) keeps
+#: re-scanning before giving up. Flicker on one or two squares (lighting drift, a passing
+#: shadow) otherwise leaves the game stuck in RECOVERY with the pieces already correct
+#: (seen 2026-11-30). Safe: only a scan that matches all 64 squares is ever accepted.
+MATCH_WINDOW_S = 4.0
 
 PROMOTION_PIECES = {"q": chess.QUEEN, "r": chess.ROOK, "b": chess.BISHOP, "n": chess.KNIGHT}
 
@@ -119,30 +124,35 @@ class GameLoop:
             rook_from = chess.square(7 if kingside else 0, rank)
             rook_to = chess.square(5 if kingside else 3, rank)
             return [
-                {"action": "pick_up", "square": from_sq},
+                {"action": "pick_up", "square": from_sq, "piece": self._piece_at(move.from_square)},
                 {"action": "place", "square": to_sq},
-                {"action": "pick_up", "square": chess.square_name(rook_from)},
+                {"action": "pick_up", "square": chess.square_name(rook_from), "piece": "r"},
                 {"action": "place", "square": chess.square_name(rook_to)},
             ]
 
         if self.board.is_en_passant(move):
             captured = chess.square(chess.square_file(move.to_square), chess.square_rank(move.from_square))
             return [
-                {"action": "pick_up", "square": chess.square_name(captured)},
+                {"action": "pick_up", "square": chess.square_name(captured), "piece": "p"},
                 {"action": "move_to_graveyard", "color": self._color_at(captured)},
-                {"action": "pick_up", "square": from_sq},
+                {"action": "pick_up", "square": from_sq, "piece": self._piece_at(move.from_square)},
                 {"action": "place", "square": to_sq},
             ]
 
         if self.board.is_capture(move):
             return [
-                {"action": "pick_up", "square": to_sq},
+                {"action": "pick_up", "square": to_sq, "piece": self._piece_at(move.to_square)},
                 {"action": "move_to_graveyard", "color": self._color_at(move.to_square)},
-                {"action": "pick_up", "square": from_sq},
+                {"action": "pick_up", "square": from_sq, "piece": self._piece_at(move.from_square)},
                 {"action": "place", "square": to_sq},
             ]
 
-        return [{"action": "pick_up", "square": from_sq}, {"action": "place", "square": to_sq}]
+        return [{"action": "pick_up", "square": from_sq, "piece": self._piece_at(move.from_square)},
+                {"action": "place", "square": to_sq}]
+
+    def _piece_at(self, square: int) -> str:
+        """Lowercase piece letter for `pick_up`: the actuator's descent depends on crown height."""
+        return self.board.piece_at(square).symbol().lower()
 
     async def _scan_with_retry(self, purpose: str) -> dict:
         """`purpose` (human_move / verify_robot / sync) only labels the log line."""
@@ -161,6 +171,27 @@ class GameLoop:
             if attempt < MAX_SCAN_ATTEMPTS - 1:
                 await asyncio.sleep(SCAN_RETRY_DELAY_S)
         return best
+
+    async def _scan_until_matches(self, purpose: str) -> tuple[dict, list[str]]:
+        """Re-scan for up to MATCH_WINDOW_S until the board equals self.prev_squares exactly.
+        Returns (last scan, mismatched squares); an empty list means it matched.
+
+        Only for checks where the expected position is already known. The human-move scan
+        keeps the CLAUDE.md §3.5 algorithm (3 attempts, then a single inference)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + MATCH_WINDOW_S
+        attempt = 0
+        while True:
+            attempt += 1
+            scan = await asyncio.to_thread(self.scan_fn)
+            wrong = self._mismatched_squares(scan)
+            self._log({"event": "scan", "purpose": purpose, "attempt": attempt,
+                       "passed_threshold": min(scan["confidence"]) >= CONFIDENCE_THRESHOLD,
+                       "matched": not wrong, "scan_id": scan.get("scan_id"),
+                       "squares": scan["squares"], "confidence": scan["confidence"]})
+            if not wrong or loop.time() >= deadline:
+                return scan, wrong
+            await asyncio.sleep(SCAN_RETRY_DELAY_S)
 
     async def play_human_turn(self) -> AsyncIterator[dict]:
         """WAITING_HUMAN -> SCANNING -> THINKING | PAUSE_FOR_PROMOTION | ERROR -> RECOVERY."""
@@ -232,8 +263,16 @@ class GameLoop:
     async def retry_scan(self) -> AsyncIterator[dict]:
         """Human confirmed the board has been physically restored after RECOVERY."""
         if self.board.turn == self.human_color:
-            # The human may have restored the board *and* made their move — accept either.
+            # Usually the board is just restored: confirm that against the stored position,
+            # tolerating flicker. If it doesn't match, the human may have restored *and* made
+            # their move, so read it as a move.
+            self.state = GameState.SCANNING
+            yield self._update("Checking the board...")
+            _, wrong = await self._scan_until_matches("restore_check")
             self.state = GameState.WAITING_HUMAN
+            if not wrong:
+                yield self._update("Your turn")
+                return
             async for update in self.play_human_turn():
                 yield update
         else:
@@ -245,8 +284,7 @@ class GameLoop:
         moves. Used at game start and after a recovery when it's the robot's turn."""
         self.state = GameState.SCANNING
         yield self._update("Checking the board...")
-        scan = await self._scan_with_retry("sync")
-        wrong = self._mismatched_squares(scan)
+        _, wrong = await self._scan_until_matches("sync")
         if wrong:
             self.state = GameState.RECOVERY
             yield self._update(f"{mismatch_message} (check {', '.join(wrong)})")
@@ -299,7 +337,7 @@ class GameLoop:
             # "illegal move" against the human. Same RECOVERY path as a gantry fault.
             self.state = GameState.SCANNING
             yield self._update("Checking the robot's move...")
-            wrong = self._mismatched_squares(await self._scan_with_retry("verify_robot"))
+            _, wrong = await self._scan_until_matches("verify_robot")
             if wrong:
                 self.state = GameState.ERROR
                 yield self._update(f"Robot move didn't land as expected: {', '.join(wrong)}")

@@ -7,7 +7,7 @@ The sketch stays useful as a bench tool. The Pi only talks FluidNC (CLAUDE.md §
 ## Bring-up from the Pi, in this order. Keep a hand on the power.
 
 Everything runs on the Pi with the gantry ESP32 on USB (`source .venv/bin/activate` first).
-`G` below is shorthand for `python scripts/gantry.py`. With the actuator ESP32 also plugged
+`G` below is shorthand for `python gantry_tools/gantry.py`. With the actuator ESP32 also plugged
 in, add `--port /dev/serial/by-id/...` (`G ports` lists them).
 
 1. **Flash FluidNC:** `G flash`. This downloads FluidNC v4.1.1 and runs its own installer,
@@ -30,7 +30,7 @@ in, add `--port /dev/serial/by-id/...` (`G ports` lists them).
    `max_travel_mm`, `G upload`.
 8. **Board:** jog the magnet over the centre of H8 (`G send --wait 'G90 G1 X35 Y35 F600'`,
    nudge with `G91` moves), read `MPos` with `G send '?'`, then regenerate the table:
-   `python scripts/make_coordinates.py --h8 X Y --pitch 35`. Better: do all four corners
+   `python gantry_tools/make_coordinates.py --h8 X Y --pitch 35`. Better: do all four corners
    (`--a1 … --h1 … --a8 … --h8 …`).
 9. **Play:** `CXRA_MOTION=real CXRA_GANTRY=/dev/ttyUSB0 CXRA_ACTUATOR=... uvicorn backend.app:app --host 0.0.0.0`
    (see motion/README.md). Run `G term` for an interactive console at any time.

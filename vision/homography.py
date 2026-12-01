@@ -52,6 +52,89 @@ def compute_homography(centers: dict[int, tuple[float, float]]) -> np.ndarray | 
     return homography
 
 
+#: Where the edge of the board nearest White appears in the camera frame.
+WHITE_EDGES = ("bottom", "top", "left", "right")
+#: Corner of the camera frame that a1 is nearest. Unambiguous at any board angle, unlike
+#: WHITE_EDGES, which is ambiguous when the board sits diagonally in the picture.
+A1_CORNERS = ("bottom-left", "bottom-right", "top-left", "top-right")
+
+
+def homography_from_board(frame: np.ndarray, white_edge: str = "bottom",
+                          a1_corner: str | None = None) -> tuple[np.ndarray | None, str]:
+    """Homography from the board's own 7x7 grid of inner corners: no ArUco markers needed.
+
+    The squares themselves are the calibration target: 49 points instead of 4 markers. Run it
+    on an EMPTY board: with the pieces set up, the pawns and back ranks hide the corners
+    between ranks 1-2 and 7-8 and detection only sometimes succeeds. The pattern alone can't
+    tell a1 from h8, so `white_edge` says which side of the camera frame White sits on.
+    Alternatively `a1_corner` names the frame corner a1 is nearest (takes precedence; use it
+    when the board is diagonal). The square colours are then checked (a1 is dark) to catch a
+    wrong setting.
+    Returns (homography or None, message).
+    """
+    if white_edge not in WHITE_EDGES:
+        raise ValueError(f"white_edge must be one of {WHITE_EDGES}")
+    if a1_corner is not None and a1_corner not in A1_CORNERS:
+        raise ValueError(f"a1_corner must be one of {A1_CORNERS}")
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    # ACCURACY refines corners but rejects some real boards outright (the laser-cut board at
+    # this camera height, 2026-11-30); fall back to the plain exhaustive search, then default.
+    found = False
+    for flags in (cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY, cv2.CALIB_CB_EXHAUSTIVE,
+                  cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_NORMALIZE_IMAGE, 0):
+        found, corners = cv2.findChessboardCornersSB(gray, (7, 7), flags=flags)
+        if found:
+            break
+    if not found:
+        return None, "board grid not found: clear the pieces off the board, and check the whole board is in view and evenly lit"
+    grid = corners.reshape(7, 7, 2)
+    h, w = gray.shape
+    if a1_corner:
+        target = {"bottom-left": (0, h), "bottom-right": (w, h), "top-left": (0, 0), "top-right": (w, 0)}[a1_corner]
+        probe = (_SQ_PX / 2, WARP_SIZE - _SQ_PX / 2)       # a1's centre in the warp
+        side = f"a1 at the {a1_corner}"
+    else:
+        target = {"bottom": (w / 2, h), "top": (w / 2, 0), "left": (0, h / 2), "right": (w, h / 2)}[white_edge]
+        probe = (WARP_SIZE / 2, WARP_SIZE)                  # middle of the rank-1 edge
+        side = f"White at the {white_edge}"
+    # cand[r][c] is assigned to the inner corner at board (x=c+1, y=7-r) squares: row 0 nearest
+    # rank 8, column 0 nearest the a-file.
+    dst = np.array([((c + 1) * _SQ_PX, WARP_SIZE - (7 - r) * _SQ_PX) for r in range(7) for c in range(7)], np.float32)
+    best = None
+    for base in (grid, grid.transpose(1, 0, 2)):  # the detector may report the grid mirrored
+        for k in range(4):
+            cand = np.rot90(base, k)
+            to_h = cand[3, 4] - cand[3, 3]     # one square toward the h-file, in image px
+            to_8 = cand[2, 3] - cand[3, 3]     # one square toward rank 8
+            if to_h[0] * to_8[1] - to_h[1] * to_8[0] >= 0:
+                continue                        # mirrored: a camera above the board never sees that
+            hom, _ = cv2.findHomography(cand.reshape(-1, 2).astype(np.float32), dst)
+            if hom is None:
+                continue
+            p = cv2.perspectiveTransform(np.array([[probe]], np.float32), np.linalg.inv(hom))[0, 0]
+            dist = float(np.hypot(p[0] - target[0], p[1] - target[1]))
+            if best is None or dist < best[0]:
+                best = (dist, hom)
+    if best is None:
+        return None, "board grid found but its orientation could not be resolved"
+    hom = best[1]
+    # Sanity check: dark squares (a1 is dark) darker than light ones, on the centre 4 ranks
+    # where pieces rarely stand at calibration time.
+    warped = cv2.cvtColor(warp(frame, hom), cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else warp(frame, hom)
+    s = int(_SQ_PX)
+    dark, light = [], []
+    for rank in range(2, 6):
+        for file in range(8):
+            y0 = WARP_SIZE - (rank + 1) * s
+            patch = warped[y0 + s // 4: y0 + 3 * s // 4, file * s + s // 4: file * s + 3 * s // 4]
+            (dark if (file + rank) % 2 == 0 else light).append(float(patch.mean()))
+    if np.mean(dark) >= np.mean(light):
+        hint = ("check which corner a1 is in (a1 is the dark corner square on White's left)" if a1_corner else
+                f"try {'left or right' if white_edge in ('bottom', 'top') else 'top or bottom'}")
+        return None, f"grid found, but with {side} the colours are wrong (a1 must be dark): {hint}."
+    return hom, f"calibrated from 49 board corners, {side}"
+
+
 def warp(frame: np.ndarray, homography: np.ndarray) -> np.ndarray:
     return cv2.warpPerspective(frame, homography, (WARP_SIZE, WARP_SIZE))
 

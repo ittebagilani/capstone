@@ -93,7 +93,7 @@ class SerialLineTransport:
 
 
 class TelnetLineTransport:
-    """FluidNC over WiFi. It exposes a raw telnet-style socket on port 23."""
+    """Raw TCP line socket on port 23: FluidNC over WiFi, and the actuator ESP32 over WiFi."""
 
     def __init__(self, host: str, port: int = 23):
         self.host = host
@@ -115,7 +115,7 @@ class TelnetLineTransport:
             raise TransportError(f"{self.host}:{self.port} is not open")
         raw = await asyncio.wait_for(self._reader.readline(), timeout)
         if not raw:
-            raise TransportError("connection closed by FluidNC")
+            raise TransportError(f"connection closed by {self.host}:{self.port}")
         return raw.decode(errors="replace").strip()
 
     async def close(self) -> None:

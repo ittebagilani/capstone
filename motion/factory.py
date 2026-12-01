@@ -7,7 +7,8 @@ Real mode reads:
 
     CXRA_GANTRY=192.168.1.50        FluidNC over WiFi (telnet, port 23)
     CXRA_GANTRY=/dev/ttyUSB0        FluidNC over USB serial
-    CXRA_ACTUATOR=/dev/ttyACM0      Akil's actuator ESP32
+    CXRA_ACTUATOR=/dev/ttyACM0      Akil's actuator ESP32 over USB serial
+    CXRA_ACTUATOR=172.20.10.11      the same ESP32 over WiFi (raw TCP, port 23)
     CXRA_ACTUATOR=sim               real gantry, actuator commands only logged (dry run)
     CXRA_COORDINATES=/path.json     defaults to firmware/coordinates.json
 """
@@ -26,6 +27,16 @@ def _gantry_transport(target: str):
     """A path is serial, anything else is a hostname or IP."""
     if target.startswith("/dev/") or target.upper().startswith("COM"):
         return SerialLineTransport(target, reset_delay_s=0.0)  # the ESP32 needs no reset wait
+    host, _, port = target.partition(":")
+    return TelnetLineTransport(host, int(port) if port else 23)
+
+
+def _actuator_transport(target: str):
+    """`sim`, a serial path, or a hostname/IP. Same line protocol on all three."""
+    if target.lower() == "sim":
+        return SimActuatorTransport()
+    if target.startswith("/dev/") or target.upper().startswith("COM"):
+        return SerialLineTransport(target)  # keeps the reset wait: opening the port reboots it
     host, _, port = target.partition(":")
     return TelnetLineTransport(host, int(port) if port else 23)
 
@@ -54,8 +65,7 @@ def build_executor(mode: Optional[str] = None, config: Optional[MotionConfig] = 
         return MotionExecutor(
             table,
             FluidNCLink(_gantry_transport(gantry_target), config),
-            ActuatorLink(SimActuatorTransport() if actuator_port.lower() == "sim"
-                         else SerialLineTransport(actuator_port), config),
+            ActuatorLink(_actuator_transport(actuator_port), config),
             config,
         )
 

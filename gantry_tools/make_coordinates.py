@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate firmware/coordinates.json from four measured corner-square centres.
 
-    python scripts/make_coordinates.py --a1 251.5 236.0 --h1 24.0 236.5 --a8 251.0 9.0 --h8 23.5 9.5
-    python scripts/make_coordinates.py --h8 35 35 --pitch 35      # Alex's one-square mode
+    python gantry_tools/make_coordinates.py --a1 251.5 236.0 --h1 24.0 236.5 --a8 251.0 9.0 --h8 23.5 9.5
+    python gantry_tools/make_coordinates.py --h8 35 35 --pitch 35      # Alex's one-square mode
 
 Measure on the real gantry: home it, jog the magnet over the centre of each corner square,
 read the position in mm (Alex's firmware: `P`). All values are mm relative to gantry home.
@@ -49,6 +49,12 @@ def main() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    try:  # keep the park position across re-calibration
+        old_park = json.loads(args.out.read_text()).get("park")
+        if old_park is not None:
+            data["park"] = old_park
+    except (OSError, ValueError):
+        pass
     text = json.dumps(data, indent=2) + "\n"
     c, g = data["coordinates"], data["graveyard"]
     xs = [pt[0] for pt in list(c.values()) + list(g.values())]

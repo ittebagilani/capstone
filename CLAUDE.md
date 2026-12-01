@@ -45,7 +45,7 @@ Raspberry Pi  (backend + vision + motion sequencing — the sole orchestrator)
  │
  ├── in-process Python call ──→ vision.scan()          # no network layer
  ├── WiFi / serial ──────────→ ESP32 running FluidNC ─→ gantry XY
- ├── USB serial ─────────────→ ESP32 #2 (Akil) ─────────→ Z actuator + electromagnet
+ ├── WiFi / USB serial ──────→ ESP32 #2 (Akil) ─────────→ Z actuator + electromagnet
  └── WebSocket ─────────────→ React frontend (HMI)
 ```
 
@@ -196,11 +196,13 @@ Backend does **not** emit raw G-code. It emits high-level actions; a thin transl
   "actions": [
     { "action": "pick_up", "square": "e7" },
     { "action": "move_to_graveyard" },
-    { "action": "pick_up", "square": "e2" },
+    { "action": "pick_up", "square": "e2", "piece": "p" },
     { "action": "place", "square": "e4" }
   ]
 }
 ```
+
+`pick_up` carries an optional `piece` (lowercase letter) so motion can pick the descent height.
 
 Decomposition rules — **the backend does all chess logic; motion just executes dumb steps:**
 
@@ -225,7 +227,7 @@ Response:
 
 | Command   | Meaning                                                                        |
 | --------- | ------------------------------------------------------------------------------ |
-| `DOWN`    | Lower to board-contact height                                                  |
+| `DOWN <n>`| Lower to height class n (1–3); plain `DOWN` = 1 (shortest stroke)              |
 | `MAG_ON`  | Energise electromagnet                                                         |
 | `UP`      | Raise above king-height clearance                                              |
 | `MAG_OFF` | De-energise (release)                                                          |
@@ -235,7 +237,10 @@ Response:
 Each command is ACKed with `OK` or `FAULT:<reason>` before the next is sent. **No
 fire-and-forget.**
 
-Full pick sequence: gantry→XY, `DOWN`, `MAG_ON`, `UP`, gantry→XY, `DOWN`, `MAG_OFF`, `UP`.
+Full pick sequence: gantry→XY, `DOWN n`, `MAG_ON`, `UP`, gantry→XY, `DOWN n`, `MAG_OFF`, `UP`.
+`n` comes from the `piece` field on `pick_up` (§4.2) via `MotionConfig.height_classes`; the
+ESP32 stores the distance per class. Transport: WiFi raw TCP :23 at `172.20.10.11`, or USB
+serial — same lines. Sketch and calibration: `firmware/actuator/`.
 
 ### 4.4 Square → mm coordinate table
 
@@ -286,13 +291,16 @@ uvicorn backend.app:app --host 0.0.0.0  # backend + built HMI at http://<pi>:800
 CXRA_VISION=real uvicorn backend.app:app --host 0.0.0.0   # use the Pi camera instead of FakeVision
 (cd frontend && npm install && npm run build)               # rebuild the HMI after frontend changes
 
-python scripts/gantry.py send '?'    # gantry ESP32 (FluidNC) from the Pi: flash, upload, send, term — see firmware/gantry/README.md
-python scripts/gantry.py --host 172.20.10.10 send '?'   # same over WiFi (Pi and ESP32 on hotspot `itteba`)
-python scripts/calibrate_ui.py [--host 172.20.10.10]     # web page :8001 — jog, mark corners/graveyard, save coordinates.json
+python gantry_tools/gantry.py send '?'    # gantry ESP32 (FluidNC) from the Pi: flash, upload, send, term — see firmware/gantry/README.md
+python gantry_tools/gantry.py --host 172.20.10.10 send '?'   # same over WiFi (Pi and ESP32 on hotspot `itteba`)
+python gantry_tools/calibrate_ui.py [--host 172.20.10.10]     # web page :8001 — jog, mark corners/graveyard, save coordinates.json
+python gantry_tools/homing_ui.py --host 172.20.10.10          # web page :8002 — live reed lamps, hold-to-jog, $H/$HY/$HX, switch-edge map
 CXRA_MOTION=real CXRA_GANTRY=172.20.10.10 CXRA_ACTUATOR=sim uvicorn backend.app:app --host 0.0.0.0   # real gantry, logged actuator
-python scripts/make_coordinates.py --h8 X Y --pitch 35   # regenerate firmware/coordinates.json
-python scripts/show_gcode.py e2e4       # print the exact machine program for one move
-python scripts/show_gcode.py --fen "<fen>" e1g1 --gcode-only > move.nc
+CXRA_MOTION=real CXRA_GANTRY=172.20.10.10 CXRA_ACTUATOR=172.20.10.11 uvicorn backend.app:app --host 0.0.0.0   # both ESP32s over WiFi
+nc 172.20.10.11 23                     # talk to the actuator ESP32 by hand (DOWN 2, UP, p, ?)
+python gantry_tools/make_coordinates.py --h8 X Y --pitch 35   # regenerate firmware/coordinates.json
+python gantry_tools/show_gcode.py e2e4       # print the exact machine program for one move
+python gantry_tools/show_gcode.py --fen "<fen>" e1g1 --gcode-only > move.nc
 
 PYTHONPATH=. python scripts/scan_once.py           # one live scan + the numbers behind each square
 PYTHONPATH=. python scripts/live_view.py           # live per-square overlay (needs display)
@@ -318,6 +326,7 @@ Single monorepo — not three repos. Integration phases need PRs that touch mult
 /vision       # camera, ArUco, homography, classifier, scan()
 /backend      # state machine, inference, Stockfish, FastAPI
 /motion       # actions -> G-code + actuator serial; FluidNC/actuator links (see motion/README.md)
+/gantry_tools # gantry bench tools: FluidNC CLI, homing/reed page, calibration page, G-code viewer
 /frontend     # React HMI (standalone chess bot app already exists, needs wiring)
 /firmware     # FluidNC config, actuator ESP32 sketch, coordinates.json
 /cad          # piece models, mounts, frame
@@ -681,12 +690,14 @@ a decision that lives only in someone's head will be re-litigated in week 10.
 | Frame handling           | 3-frame majority vote inside `scan()`                 | ~200ms for a large reliability win; invisible to callers.                                             |
 | Actuator controller      | Separate ESP32 (was Arduino), USB serial from Pi                  | Preserves Akil's working code; decouples his subsystem from Alex's FluidNC during parallel work.      |
 | Orchestration            | Pi sequences both controllers                         | One brain; no gantry↔actuator cross-talk to debug.                                                      |
+| Actuator link + heights (Nov 30) | WiFi raw TCP :23 (serial kept), `DOWN <n>`, 3 classes on ESP32 | No FluidNC needed — same socket from a 30-line WiFiServer. Timed servo, so UP overruns onto the top stop each cycle. ESP owns distances, Pi owns piece→class. |
 | Actuator chip            | ESP32 instead of Arduino (Oct 14)                     | Akil's switch. Same USB serial line protocol, no Pi code change. Still separate from the FluidNC ESP32. |
 | Gantry move completion   | Poll FluidNC `?` until `Idle`                         | Fixed sleeps break when acceleration is retuned.                                                      |
 | Scan validity            | Legal-move match, not confidence                      | Chess logic is a stronger validator than classifier certainty.                                        |
 | Move inference method    | Brute-force simulate all legal moves                  | Microseconds; handles castling/en passant/promotion for free.                                         |
 | Promotion                | Human physically swaps, prompted by HMI               | Four promotion moves are indistinguishable in occupancy space; gantry piece-swapping is out of scope. |
 | Distortion correction    | ArUco + homography, single camera                     | Same result as multi-camera at a fraction of the complexity; self-correcting if bumped.               |
+| Board localisation (Nov 27) | Board's own 7x7 inner corners, empty board, cached homography | No room for markers on the laser-cut board; 49 points beat 4. Live view (`scripts/camera_preview.py`) has a Calibrate button. ArUco code kept. |
 | Accuracy metric          | Board-level, ≥99.9% per-square target                 | 99% per-square = 52% board-level. Per-square alone is misleading.                                     |
 | Gantry: OpenBuilds ACRO  | **Rejected**                                          | Advertised 500×500 is footprint; actual travel 300×300. Insufficient X. Also unavailable.             |
 | Gantry direction         | Frame-only laser engraver kit, ESP32/FluidNC retained | Mass-produced mechanics at low cost; preserves Alex's firmware investment.                            |

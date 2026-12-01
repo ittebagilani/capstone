@@ -39,6 +39,17 @@ class MotionConfig:
     #: mechanical down-or-up stroke, which is the slowest thing in the loop.
     actuator_timeout_s: float = 10.0
 
+    #: Piece type (python-chess symbol, lowercase) -> actuator height class, sent as
+    #: `DOWN <n>`. The ESP32 stores how far each class travels (firmware/actuator/README.md);
+    #: the Pi only knows which pieces share a crown height. Class 1 is the shortest stroke
+    #: (tallest pieces) and is what a plain `DOWN` means, so an unknown piece never crashes
+    #: the magnet into the board. PROVISIONAL grouping until Akil measures the crowns.
+    height_classes: tuple[tuple[str, int], ...] = (
+        ("k", 1), ("q", 1),
+        ("r", 2), ("b", 2), ("n", 2),
+        ("p", 3),
+    )
+
     #: Emitted once at the top of every program. G21 = mm, G90 = absolute positioning.
     #: Re-asserted per program rather than assumed, so a program is valid from any prior state.
     preamble: tuple[str, ...] = ("G21", "G90")

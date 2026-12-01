@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Gantry ESP32 (FluidNC) from the Pi over USB. No laptop, no web UI.
 
-    python scripts/gantry.py ports                         # what's plugged in
-    python scripts/gantry.py flash                         # install FluidNC (replaces Alex's sketch)
-    python scripts/gantry.py upload                        # push firmware/gantry/config.yaml, reboot
-    python scripts/gantry.py send '?' '$X' 'G91 G1 X10 F300' G90
-    python scripts/gantry.py send --wait '$H'              # wait until Idle after the last line
-    python scripts/gantry.py log                           # reboot and print the boot log
-    python scripts/gantry.py term                          # interactive console (FluidTerm)
+    python gantry_tools/gantry.py ports                         # what's plugged in
+    python gantry_tools/gantry.py flash                         # install FluidNC (replaces Alex's sketch)
+    python gantry_tools/gantry.py upload                        # push firmware/gantry/config.yaml, reboot
+    python gantry_tools/gantry.py send '?' '$X' 'G91 G1 X10 F300' G90
+    python gantry_tools/gantry.py send --wait '$H'              # wait until Idle after the last line
+    python gantry_tools/gantry.py log                           # reboot and print the boot log
+    python gantry_tools/gantry.py term                          # interactive console (FluidTerm)
 
 --port picks the device. Without it, the single connected USB serial device is used. With
 both ESP32s plugged in, pass it, e.g. --port /dev/serial/by-id/usb-Silicon_Labs_CP2102...
@@ -299,7 +299,7 @@ def cmd_flash(args) -> int:
                                   "0x10000", "wifi/firmware.bin", "0x8000", "wifi/partitions.bin",
                                   "0x3d0000", "wifi/littlefs.bin"], cwd=tree)
     if rc == 0:
-        print("flashed. Next: python scripts/gantry.py upload")
+        print("flashed. Next: python gantry_tools/gantry.py upload")
     return rc
 
 

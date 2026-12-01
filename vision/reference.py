@@ -29,14 +29,20 @@ def load_reference() -> np.ndarray | None:
 
 
 def main():
-    from vision.camera import capture_mean, open_camera  # Pi-only import
+    import time
+
+    from vision.camera import SETTINGS_PATH, capture_mean, lock_settings, open_camera  # Pi-only import
 
     homography = load_homography()
     if homography is None:
         print("No vision/calibration.json — run calibrate_picam.py first.")
         return
+    if SETTINGS_PATH.exists():
+        SETTINGS_PATH.unlink()  # re-measure auto exposure/white balance on the empty board
     picam2 = open_camera()
     try:
+        print("Locked camera settings:", lock_settings(picam2))
+        time.sleep(0.5)
         frame = capture_mean(picam2)
     finally:
         picam2.stop()

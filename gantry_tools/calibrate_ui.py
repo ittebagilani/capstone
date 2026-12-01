@@ -2,7 +2,7 @@
 """Corner calibration page for the gantry. Jog the magnet onto each corner square, mark it,
 save -> firmware/coordinates.json.
 
-    python scripts/calibrate_ui.py [--port /dev/serial/by-id/... | --host 172.20.10.10] [--http-port 8001]
+    python gantry_tools/calibrate_ui.py [--port /dev/serial/by-id/... | --host 172.20.10.10] [--http-port 8001]
 
 Then open http://<pi-ip>:8001 on a phone or laptop on the same network.
 Talks to FluidNC over USB, so stop the backend (and any `gantry.py term`) first: two programs
@@ -195,6 +195,12 @@ def api_save():
         moved = clamp_graveyard(data, SOFT_X, SOFT_Y)
     except ValueError as exc:
         raise HTTPException(409, str(exc))
+    try:  # keep the park position across re-calibration
+        data["park"] = json.loads(DEFAULT_TABLE_PATH.read_text()).get("park") or data.get("park")
+    except (OSError, ValueError):
+        pass
+    if data.get("park") is None:
+        data.pop("park", None)
     DEFAULT_TABLE_PATH.write_text(json.dumps(data, indent=2) + "\n")
     c = data["coordinates"]
     notes = warnings_for(data) + ([f"{len(moved)} graveyard slots pulled inside travel"] if moved else [])

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Print the exact machine program for one move. No hardware, no backend running.
 
-    python scripts/show_gcode.py e2e4
-    python scripts/show_gcode.py --fen "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1" e1g1
-    python scripts/show_gcode.py --fen "8/8/8/3pP3/8/8/8/4K2k w - d6 0 2" e5d6
-    python scripts/show_gcode.py --gcode-only e2e4 > move.nc
+    python gantry_tools/show_gcode.py e2e4
+    python gantry_tools/show_gcode.py --fen "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1" e1g1
+    python gantry_tools/show_gcode.py --fen "8/8/8/3pP3/8/8/8/4K2k w - d6 0 2" e5d6
+    python gantry_tools/show_gcode.py --gcode-only e2e4 > move.nc
 
 This is the tool for checking a move before trusting it to the machine, and for pasting a
 worked example into the report. Without `--coordinates` it uses the synthetic grid, which is

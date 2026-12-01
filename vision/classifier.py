@@ -18,6 +18,11 @@ PIXEL_DIFF = 30.0    # per-pixel colour distance from reference that counts as "
 OCCUPIED_FRAC = 0.20  # fraction of a square's changed pixels above which it's occupied
 WHITE_RATIO = 0.60    # changed-pixel brightness / local light-square brightness above which
                       # the piece is white. Dark squares sit ~0.75, black pieces should be far below.
+WHITE_MIN_BRIGHTEN = 1.04  # a "white" square's brightest 10% / its own empty reference must reach
+                      # this. A white piece always brightens part of its square; a shadow only
+                      # darkens it. Rig, 2026-11-30 (starting position + 2 moves): white pieces
+                      # 1.07-1.68, empty squares 0.92-1.05, the d7 shadow that read as a white
+                      # piece 0.92. Without this, a shadowed empty light square reads "white".
 
 
 def _gain_matched(live: np.ndarray, ref: np.ndarray) -> np.ndarray:
@@ -71,8 +76,20 @@ def classify(live: np.ndarray, ref: np.ndarray) -> tuple[list[str], list[float]]
             continue
 
         ratio = float(lum(lv)[changed].mean()) / max(light_level[i], 1.0)
-        squares.append(WHITE if ratio > WHITE_RATIO else BLACK)
-        confidence.append(min(occ_conf, _margin_confidence(ratio, WHITE_RATIO, 0.3)))
+        if ratio > WHITE_RATIO:
+            brighten = float(np.percentile(lum(lv), 90)) / max(float(lum(rf).mean()), 1.0)
+            if brighten < WHITE_MIN_BRIGHTEN:
+                # Changed and bright-ish, but nothing got brighter than the empty square:
+                # a shadow on an empty light square, not a white piece.
+                squares.append(EMPTY)
+                confidence.append(_margin_confidence(brighten, WHITE_MIN_BRIGHTEN, 0.1))
+                continue
+            squares.append(WHITE)
+            confidence.append(min(occ_conf, _margin_confidence(ratio, WHITE_RATIO, 0.3),
+                                  _margin_confidence(brighten, WHITE_MIN_BRIGHTEN, 0.1)))
+        else:
+            squares.append(BLACK)
+            confidence.append(min(occ_conf, _margin_confidence(ratio, WHITE_RATIO, 0.3)))
     return squares, confidence
 
 

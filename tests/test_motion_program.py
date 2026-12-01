@@ -221,7 +221,7 @@ def test_en_passant_removes_the_pawn_from_its_actual_square():
     board = chess.Board("8/8/8/3pP3/8/8/8/4K2k w - d6 0 2")
     actions = _loop(board)._actions_for(chess.Move.from_uci("e5d6"))
     # The captured pawn is on d5, not on the destination d6.
-    assert actions[0] == {"action": "pick_up", "square": "d5"}
+    assert actions[0] == {"action": "pick_up", "square": "d5", "piece": "p"}
     assert actions[1]["action"] == "move_to_graveyard"
     assert actions[1]["color"] == "black"
     program = compile_actions(actions, TABLE)
@@ -233,3 +233,47 @@ def test_castling_is_one_program_with_both_pieces():
     actions = _loop(board)._actions_for(chess.Move.from_uci("e1g1"))
     program = compile_actions(actions, TABLE)
     assert [m.target for m in moves(program)] == ["e1", "g1", "h1", "f1"]
+
+
+def test_park_appended_when_table_has_one():
+    from motion.coordinates import CoordinateTable
+    from motion.program import GantryMove, compile_actions
+
+    base = CoordinateTable.synthetic()
+    parked = CoordinateTable(base.square_size_mm, {s: base.square(s) for s in "a1 b1 c1 d1 e1 f1 g1 h1".split()} | base._coordinates,
+                             {k: base.graveyard_slot(k) for k in base.graveyard_slots()}, park=(6.0, 11.0))
+    actions = [{"action": "pick_up", "square": "e2"}, {"action": "place", "square": "e4"}]
+    last = compile_actions(actions, parked).steps[-1]
+    assert isinstance(last, GantryMove) and (last.x, last.y) == (6.0, 11.0)
+    assert not (isinstance(compile_actions(actions, base).steps[-1], GantryMove))  # no park -> unchanged
+
+
+# --- actuator heights: DOWN <n> per piece (firmware/actuator/README.md) -----------------
+
+
+def test_down_carries_the_held_pieces_height_to_every_descent():
+    """A captured queen descends at height 1 to grip AND at the graveyard; the capturing pawn at 3."""
+    board = chess.Board("rnb1kbnr/pppppppp/8/8/3q4/4P3/PPPP1PPP/RNBQKBNR w KQkq - 0 1")
+    actions = _loop(board)._actions_for(chess.Move.from_uci("e3d4"))
+    assert actions[0]["piece"] == "q" and actions[2]["piece"] == "p"
+    downs = [c for c in commands(compile_actions(actions, TABLE)) if c.startswith("DOWN")]
+    assert downs == ["DOWN 1", "DOWN 1", "DOWN 3", "DOWN 3"]
+
+
+def test_castling_uses_king_then_rook_heights():
+    board = chess.Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1")
+    actions = _loop(board)._actions_for(chess.Move.from_uci("e1g1"))
+    downs = [c for c in commands(compile_actions(actions, TABLE)) if c.startswith("DOWN")]
+    assert downs == ["DOWN 1", "DOWN 1", "DOWN 2", "DOWN 2"]
+
+
+def test_pick_up_without_piece_sends_plain_down():
+    """Plain DOWN is height 1 on the ESP32, the shortest (safe) stroke."""
+    actions = [{"action": "pick_up", "square": "e2"}, {"action": "place", "square": "e4"}]
+    assert [c for c in commands(compile_actions(actions, TABLE)) if c.startswith("DOWN")] == ["DOWN", "DOWN"]
+
+
+def test_unknown_piece_is_rejected_before_movement():
+    with pytest.raises(MotionCompileError):
+        compile_actions([{"action": "pick_up", "square": "e2", "piece": "x"},
+                         {"action": "place", "square": "e4"}], TABLE)

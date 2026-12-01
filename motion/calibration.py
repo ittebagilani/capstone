@@ -3,7 +3,7 @@
 Calibration procedure (Alex, on the real gantry):
   1. Home the machine.
   2. Jog the magnet over the centre of a1, read the position in mm. Repeat for h1, a8, h8.
-  3. `python scripts/make_coordinates.py --a1 X Y --h1 X Y --a8 X Y --h8 X Y`
+  3. `python gantry_tools/make_coordinates.py --a1 X Y --h1 X Y --a8 X Y --h8 X Y`
 
 The 64 centres are bilinearly interpolated between the four corners. That absorbs the board
 being rotated, offset, or slightly skewed relative to the gantry, and the X and Y axes having
@@ -15,7 +15,7 @@ Graveyard slots are extrapolated off the same grid, in columns beyond the board 
 from home (CLAUDE.md §8.5: graveyard opposite home, so captures never drag across the board).
 
 This module computes values only. It never reads the gantry or writes files. `motion.coordinates`
-stays the only reader, and `scripts/make_coordinates.py` is the only writer.
+stays the only reader, and `gantry_tools/make_coordinates.py` is the only writer.
 """
 from __future__ import annotations
 

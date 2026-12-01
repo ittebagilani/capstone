@@ -58,3 +58,17 @@ def test_vote_majority_and_disagreement_lowers_confidence():
     assert squares[0] == WHITE
     assert confidence[0] == (0.9 + 0.9) / 3
     assert confidence[1:] == [1.0] * 63
+
+
+def test_shadow_on_empty_light_square_is_empty_not_white():
+    """Rig, 2026-11-30: a tall piece's shadow darkened the empty light square d7 by ~15%, and
+    the classifier called it a white piece, leaving the game stuck in RECOVERY. A white piece
+    brightens part of its square; a shadow only darkens it."""
+    ref = _render({})
+    live = _render({"e4": WHITE_PIECE, "c5": BLACK_PIECE})
+    sq = chess.D7                                          # empty light square (d7)
+    y0, x0 = (7 - chess.square_rank(sq)) * CELL, chess.square_file(sq) * CELL
+    live[y0:y0 + CELL, x0:x0 + CELL] *= 0.82               # shadow over the whole square
+    squares, _ = classify(live.round().astype(np.uint8), ref.round().astype(np.uint8))
+    assert squares[sq] == EMPTY
+    assert squares[chess.E4] == WHITE and squares[chess.C5] == BLACK

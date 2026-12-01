@@ -165,3 +165,37 @@ async def test_new_game_waits_for_correct_setup():
     physical.set_board(chess.Board())
     updates = await drain(loop.retry_scan())
     assert updates[-1]["game_state"] == GameState.WAITING_HUMAN.value
+
+
+@pytest.mark.asyncio
+async def test_confirm_after_recovery_tolerates_flicker(monkeypatch):
+    """Rig, 2026-11-30: pieces restored correctly, but b3/f3 flickered as white on some scans,
+    so every confirm went straight back to RECOVERY. The restore check must re-scan and
+    accept the first scan that matches the stored position exactly."""
+    from backend.inference import board_to_squares
+
+    monkeypatch.setattr("backend.state.MATCH_WINDOW_S", 2.0)
+    board = chess.Board()
+    good = board_to_squares(board)
+    flicker = list(good)
+    flicker[chess.F3] = "white"                                  # an empty light square misread
+    frames = iter([flicker, flicker, good])
+    scans = lambda: {"squares": next(frames, good), "confidence": [0.7] * 64, "scan_id": "x"}
+    loop = GameLoop(board, scans, FirstLegalMoveEngine())
+    loop.state = GameState.RECOVERY
+    updates = await drain(loop.retry_scan())
+    assert loop.state == GameState.WAITING_HUMAN
+    assert updates[-1]["message"] == "Your turn"
+
+
+@pytest.mark.asyncio
+async def test_restore_check_never_accepts_a_wrong_board():
+    from backend.inference import board_to_squares
+
+    board = chess.Board()
+    wrong = board_to_squares(board)
+    wrong[chess.F3] = "white"
+    loop = GameLoop(board, lambda: {"squares": wrong, "confidence": [1.0] * 64, "scan_id": "x"}, FirstLegalMoveEngine())
+    loop.state = GameState.RECOVERY
+    await drain(loop.retry_scan())
+    assert loop.state in (GameState.RECOVERY, GameState.ERROR)

@@ -164,15 +164,101 @@ class FluidNCLink:
         await self.send(gcode)
         await self.wait_idle()
 
+    async def report(self) -> dict:
+        """Full status: {"state", "mpos": (x, y), "pn": switches reading triggered, e.g. "XY"}."""
+        async with self._lock:
+            await self.transport.write_line("?")
+            deadline = asyncio.get_running_loop().time() + self.config.ack_timeout_s
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise GantryError("no status report from FluidNC", "gantry_timeout")
+                try:
+                    reply = await self.transport.read_line(remaining)
+                except (asyncio.TimeoutError, TimeoutError):
+                    raise GantryError("no status report from FluidNC", "gantry_timeout") from None
+                if STATUS_RE.match(reply):
+                    break
+        fields = reply.strip("<>").split("|")
+        out = {"state": fields[0].split(":")[0], "mpos": (0.0, 0.0), "pn": ""}
+        for f in fields[1:]:
+            if f.startswith("MPos:"):
+                x, y, *_ = f[5:].split(",")
+                out["mpos"] = (float(x), float(y))
+            elif f.startswith("Pn:"):
+                out["pn"] = f[3:]
+        return out
+
     async def home(self) -> None:
-        """`$H`. Run once per session before the first move — machine coordinates are
-        meaningless until then, and every value in `coordinates.json` is relative to home."""
+        """`$H` once per session before the first move: machine coordinates are meaningless
+        until then. Skipped when FluidNC is already Idle (homed this power-on, e.g. only the
+        backend restarted): the position is still valid and re-homing from the park spot is
+        what kept failing.
+
+        Never moves the head before homing. Rig, 2026-11-30: a move-off step to X 30 put the
+        head where the carriage magnet misses the Y reed (each reed only sees the magnet near
+        one position of the *other* axis), so Y homing never triggered and ran into the frame.
+        A switch reading closed before homing is treated as FluidNC's frozen post-failure
+        state: restart FluidNC (no motion) to clear it. No automatic retry on failure.
+        """
+        rep = await self.report()
+        if rep["state"] == "Idle":
+            log.info("already homed (Idle at X%.1f Y%.1f): skipping homing", *rep["mpos"])
+            return
+        if rep["pn"]:
+            log.warning("switches %s read closed before homing: restarting FluidNC to clear a stale reading",
+                        rep["pn"])
+            await self.restart()
         async with self._lock:
             await self.transport.write_line("$H")
             # FluidNC only answers `ok` once the homing cycle has finished, which is far
             # longer than a normal line ack — a 5s ack timeout would fail every time.
             await self._await_ok("$H", timeout=self.config.home_timeout_s)
-        await self.wait_idle()
+        await self._wait_homed()
+
+    async def _wait_homed(self) -> None:
+        """Poll until Idle after `$H`. While the homing cycle runs, a status query can go
+        unanswered for several seconds (seen on the rig over WiFi, 2026-11-30): that means
+        busy, not failed. Only an alarm or home_timeout_s is a failure."""
+        deadline = asyncio.get_running_loop().time() + self.config.home_timeout_s
+        while True:
+            try:
+                state = await self.status()
+            except GantryError as exc:
+                if exc.code != "gantry_timeout":
+                    raise
+                state = None  # no reply yet: homing still running
+            if state == "Idle":
+                return
+            if state in HALTED_STATES:
+                raise GantryError(f"homing ended in {state}", "limit_switch_fault")
+            if asyncio.get_running_loop().time() > deadline:
+                raise GantryError(f"homing not finished after {self.config.home_timeout_s}s", "gantry_timeout")
+            await asyncio.sleep(0.5)
+
+    async def restart(self, boot_s: float = 6.0) -> None:
+        """Reboot FluidNC (`$Bye`) and reconnect. Clears stuck alarms and stale switch states."""
+        async with self._lock:
+            await self.transport.write_line("\x18")
+            await asyncio.sleep(1.0)
+            await self.transport.write_line("$Bye")
+            await asyncio.sleep(0.5)
+            try:
+                await self.transport.close()
+            except Exception:
+                pass
+            await asyncio.sleep(boot_s)
+            last = None
+            for _ in range(10):  # WiFi needs a few seconds to rejoin after boot
+                try:
+                    await self.transport.open()
+                    break
+                except OSError as exc:
+                    last = exc
+                    await asyncio.sleep(2.0)
+            else:
+                raise GantryError(f"FluidNC did not come back after restart: {last}", "gantry_timeout")
+            await self._drain()
 
     async def unlock(self) -> None:
         """`$X`. Clears an alarm. Only after a human has confirmed the board is clear."""

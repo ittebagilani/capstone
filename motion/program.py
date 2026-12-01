@@ -131,6 +131,9 @@ def compile_actions(
     ]
     slots: list[str] = []
     carrying = False
+    #: `DOWN` or `DOWN <n>` for the piece in hand. The piece's crown height decides how far the
+    #: magnet travels, at the pick-up square and again wherever it is set down.
+    held_down = DOWN
 
     for index, action in enumerate(actions):
         if not isinstance(action, dict) or "action" not in action:
@@ -145,9 +148,10 @@ def compile_actions(
                 )
             square = _require_square(action, index)
             x, y = table.square(square)
+            held_down = _down_for(action, index, config)
             steps += [
                 GantryMove(x, y, config.travel_feed_mm_min, square),
-                ActuatorCommand(DOWN, f"descend over {square}"),
+                ActuatorCommand(held_down, f"descend over {square}"),
                 ActuatorCommand(MAG_ON, f"grip {square}"),
                 ActuatorCommand(UP, f"lift from {square}"),
             ]
@@ -160,7 +164,7 @@ def compile_actions(
             x, y = table.square(square)
             steps += [
                 GantryMove(x, y, config.travel_feed_mm_min, square),
-                ActuatorCommand(DOWN, f"descend over {square}"),
+                ActuatorCommand(held_down, f"descend over {square}"),
                 ActuatorCommand(MAG_OFF, f"release on {square}"),
                 ActuatorCommand(UP, f"retract from {square}"),
             ]
@@ -178,7 +182,7 @@ def compile_actions(
             x, y = table.graveyard_slot(slot)
             steps += [
                 GantryMove(x, y, config.travel_feed_mm_min, f"graveyard:{slot}"),
-                ActuatorCommand(DOWN, f"descend over {slot}"),
+                ActuatorCommand(held_down, f"descend over {slot}"),
                 ActuatorCommand(DROP, f"release into {slot}"),
                 ActuatorCommand(UP, f"retract from {slot}"),
             ]
@@ -199,6 +203,10 @@ def compile_actions(
             "action list ends while still holding a piece — the gantry would park with a "
             "piece stuck to the magnet"
         )
+    if table.park is not None:
+        # Clear the camera's view so the backend's post-move verification scan sees the
+        # whole board (CLAUDE.md §11, robot move verification).
+        steps.append(GantryMove(table.park[0], table.park[1], config.travel_feed_mm_min, "park"))
 
     return MotionProgram(
         move_id=move_id or str(uuid4()),
@@ -214,3 +222,16 @@ def _require_square(action: dict, index: int) -> str:
     if not isinstance(square, str):
         raise MotionCompileError(f"action {index}: {action['action']} needs a 'square' string")
     return square
+
+
+def _down_for(action: dict, index: int, config: MotionConfig) -> str:
+    """`DOWN <n>` for a pick_up carrying a `piece`, plain `DOWN` (height 1) without one."""
+    piece = action.get("piece")
+    if piece is None:
+        return DOWN
+    classes = dict(config.height_classes)
+    if not isinstance(piece, str) or piece.lower() not in classes:
+        raise MotionCompileError(
+            f"action {index}: unknown piece {piece!r} — expected one of {sorted(classes)}"
+        )
+    return f"{DOWN} {classes[piece.lower()]}"

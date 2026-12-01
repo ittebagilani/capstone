@@ -44,11 +44,15 @@ class CoordinateTable:
         coordinates: dict[str, tuple[float, float]],
         graveyard: dict[str, tuple[float, float]],
         source: Optional[str] = None,
+        park: Optional[tuple[float, float]] = None,
     ):
         self.square_size_mm = square_size_mm
         self._coordinates = coordinates
         self._graveyard = graveyard
         self.source = source or "<memory>"
+        #: Where the head waits between moves, out of the camera's view of the board, so the
+        #: post-move verification scan isn't blocked by the head. Optional: None = stay put.
+        self.park = park
 
     # -- construction ----------------------------------------------------------------
 
@@ -89,8 +93,9 @@ class CoordinateTable:
                 f"graveyard slot names must look like 'white_1'/'black_2', got: {', '.join(sorted(bad_slots))}"
             )
         graveyard = {k: _as_xy(k, v) for k, v in raw_graveyard.items()}
+        park = _as_xy("park", data["park"]) if data.get("park") is not None else None
 
-        return cls(square_size, coordinates, graveyard, source=source)
+        return cls(square_size, coordinates, graveyard, source=source, park=park)
 
     @classmethod
     def load(cls, path: Optional[Path | str] = None) -> "CoordinateTable":

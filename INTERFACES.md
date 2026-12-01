@@ -92,7 +92,7 @@ and the same call drives real hardware. See `motion/README.md`.
 
 Actions are compiled to a complete machine program *before* anything moves, so the exact
 G-code for a move can be printed, hashed and diffed with no hardware attached
-(`python scripts/show_gcode.py e2e4`). The same move against the same `coordinates.json`
+(`python gantry_tools/show_gcode.py e2e4`). The same move against the same `coordinates.json`
 always compiles to byte-identical G-code.
 
 **Payload:**
@@ -102,9 +102,9 @@ always compiles to byte-identical G-code.
   "type": "execute_move",
   "move_id": "uuid-v4-string",
   "actions": [
-    { "action": "pick_up", "square": "e7" },
+    { "action": "pick_up", "square": "e7", "piece": "p" },
     { "action": "move_to_graveyard", "color": "black" },
-    { "action": "pick_up", "square": "e2" },
+    { "action": "pick_up", "square": "e2", "piece": "p" },
     { "action": "place", "square": "e4" }
   ]
 }
@@ -116,6 +116,13 @@ never names a slot — but only the backend knows what colour the captured piece
 without it captured pieces cannot be filed into matching columns. The field is optional: if
 it is absent the motion layer still allocates the next free slot, so an older sender keeps
 working.
+
+`pick_up` carries an **optional** `piece`: the lowercase python-chess letter (`k q r b n p`)
+of the piece being lifted. Magnetic discs are in the crowns (CLAUDE.md §8.1), so the
+actuator's descent depends on piece height. The motion layer maps the piece to a height class
+(`MotionConfig.height_classes`) and sends `DOWN <n>` for the pick-up and again for the
+matching `place` / graveyard drop. Without `piece` it sends plain `DOWN` (height 1, the
+shortest stroke), so an older sender still works and never drives the magnet into the board.
 
 - A single chess move decomposes into one or more `pick_up` / `place` / `move_to_graveyard`
   steps. Examples:
@@ -161,8 +168,10 @@ state stays authoritative either way. Strings the motion layer emits today:
 
 ## 4. Backend/Motion → Actuator (Z-axis + electromagnet)
 
-**Transport: DECIDED — Akil's own ESP32 (not the FluidNC one) is a dumb serial slave, driven over USB
-serial directly from the Pi. The Pi is the sole orchestrator.**
+**Transport: DECIDED — Akil's own ESP32 (not the FluidNC one) is a dumb line-protocol slave,
+driven directly from the Pi over WiFi (raw TCP port 23, fixed IP `172.20.10.11` on hotspot
+`itteba`, same as the gantry) or USB serial. Same commands on both. The Pi is the sole
+orchestrator.** The sketch is `firmware/actuator/actuator.ino`; it does not run FluidNC.
 
 Rejected alternative: folding actuator control into FluidNC on the ESP32 via custom M-codes.
 That means recompiling FluidNC with a custom plugin, and it welds Akil's subsystem to Alex's
@@ -174,7 +183,7 @@ The resulting topology:
 ```
 Pi (backend + vision + motion translation)
  ├── WiFi  → ESP32 running FluidNC → gantry XY
- └── USB serial → ESP32 #2 (Akil) → Z actuator + electromagnet
+ └── WiFi (or USB serial) → ESP32 #2 (Akil) → Z actuator + electromagnet
 ```
 
 The Pi sequences both. Critical consequence: **the motion layer must wait for the gantry to
@@ -189,14 +198,17 @@ handler with a serial-line reader and everything else stays.
 
 | Command | Meaning |
 |---|---|
-| `DOWN` | Lower actuator to board-contact height |
+| `DOWN <n>` | Lower to height class `n` (1–3) for the held/target piece. Plain `DOWN` = `DOWN 1`. Refused with `FAULT:not_raised` unless fully up. Calibrated distances live on the ESP32 (`STORE n`, see `firmware/actuator/README.md`). |
 | `MAG_ON` | Activate electromagnet |
 | `UP` | Raise actuator above king-height clearance |
 | `MAG_OFF` | Deactivate electromagnet (release piece) |
 | `DROP` | Release sequence at graveyard position (may just be `MAG_OFF` with no coordinate — actuator doesn't need to know it's over the graveyard, gantry positions XY first) |
 
 - Actuator ACKs each command with `OK` or `FAULT:<reason>` before the motion layer sends
-  the next one. No fire-and-forget — every step is confirmed.
+  the next one, and only once the motion has **finished**. No fire-and-forget — every step
+  is confirmed.
+- Faults the sketch sends: `busy`, `bad_height`, `height_not_calibrated`, `not_raised`,
+  `top_switch_timeout`, `stopped`, `unknown_command`.
 - Full pick sequence from motion layer's perspective: gantry moves to square XY → `DOWN` →
   `MAG_ON` → `UP` → gantry moves to destination XY → `DOWN` → `MAG_OFF` → `UP`.
 
@@ -366,6 +378,8 @@ you have real confidence distributions; put the tuned number here and stop touch
 | Graveyard slot assignment | Motion layer allocates; backend supplies an optional `color` | Only the backend knows the captured piece's colour; only the motion layer knows which slots are free. |
 | Gantry fault handling | Stop, report, route to `recovery`. No auto-retry. | The board is out of sync with stored state; a human restoring it is the existing, safe answer. |
 | Gantry link drop (Nov 25) | Reconnect once and resend the same line; faults still stop | A dead WiFi socket is not a machine fault. Every gantry line is idempotent (`G21`, `G90`, absolute `G1`, `?`), so resending lands in the same place. Alarms, rejections and timeouts still go to `recovery`. |
+| Actuator link + heights (Nov 30) | WiFi raw TCP :23 to the actuator ESP32 (USB serial kept); `DOWN <n>`, 3 height classes stored on the ESP32, piece→class on the Pi | No FluidNC: a 30-line `WiFiServer` gives the same socket FluidNC does and keeps Akil's sketch (§4 decision stands). The servo is continuous-rotation with no encoder, so heights are timed from the top and `UP` overruns onto the top stop each cycle to cancel drift. The ESP32 owns distances, the Pi owns which piece is which, same split as gantry coordinates. Additive: plain `DOWN` still works. |
+| Board localisation (Nov 27) | Homography from the board's own 7x7 inner corners (empty board); ArUco kept as an option | The laser-cut board has no room for markers (graveyards beyond the files, the frame is full along the ranks). 49 points beat 4; the homography was always computed once and cached, so the markers' only extra was recalibrating with pieces on. `white_edge` resolves a1 vs h8; a dark/light check catches a wrong setting. |
 
 **Open items blocking Phase 1 completion:**
 

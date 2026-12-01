@@ -72,7 +72,7 @@ replayed game files its captures into the same slots in the same order.
 That gives you three things worth having in November:
 
 - `program.checksum` in the log per move. Two runs of e2e4 that differ mean the table changed.
-- `python scripts/show_gcode.py e2e4` prints the program for any move with no hardware.
+- `python gantry_tools/show_gcode.py e2e4` prints the program for any move with no hardware.
 - A failed move is reproducible from the log alone — you have the exact lines that were sent.
 
 **Rejection before movement.** The compiler tracks whether the magnet is holding a piece and
@@ -147,7 +147,7 @@ home, so an un-homed machine puts every piece in the wrong place.
 - **`coordinates.json` does not exist yet.** It is generated during gantry calibration and is
   Alex's to produce (INTERFACES.md §5). Nothing here fabricates one. Until it lands, `sim`
   falls back to the synthetic grid. To generate it: home the gantry, jog over the centres of
-  a1, h1, a8, h8, then `python scripts/make_coordinates.py --a1 X Y --h1 X Y --a8 X Y --h8 X Y`
+  a1, h1, a8, h8, then `python gantry_tools/make_coordinates.py --a1 X Y --h1 X Y --a8 X Y --h8 X Y`
   (`motion/calibration.py`: bilinear interpolation, graveyard beyond the far file).
 - **`travel_feed_mm_min` is a guess at 6000.** These frames are sold for a ~200g laser
   module; the pick-and-place head is 400–600g. Set it from what the machine can actually

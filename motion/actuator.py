@@ -13,6 +13,15 @@ from motion.transport import LineTransport
 log = logging.getLogger("cxra.motion.actuator")
 
 VALID_COMMANDS = frozenset({"DOWN", "MAG_ON", "UP", "MAG_OFF", "DROP"})
+#: `DOWN <n>` picks one of the actuator's calibrated heights (firmware/actuator/README.md).
+HEIGHT_CLASSES = frozenset({"1", "2", "3"})
+
+
+def is_valid_command(command: str) -> bool:
+    verb, _, arg = command.partition(" ")
+    if verb not in VALID_COMMANDS:
+        return False
+    return arg == "" or (verb == "DOWN" and arg in HEIGHT_CLASSES)
 
 
 class ActuatorFault(RuntimeError):
@@ -39,7 +48,7 @@ class ActuatorLink:
         await self.transport.close()
 
     async def send(self, command: str) -> None:
-        if command not in VALID_COMMANDS:
+        if not is_valid_command(command):
             raise ActuatorFault(f"unknown actuator command {command!r}", "invalid_command")
         async with self._lock:
             log.debug("actuator > %s", command)
