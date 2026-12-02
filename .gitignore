@@ -12,6 +12,8 @@ build/
 vision/calibration.json
 vision/empty_reference.png
 vision/camera_settings.json
+vision/lighting/
+vision/geometry.json
 logs/
 frontend/dist/
 
@@ -20,3 +22,7 @@ vision/samples/
 
 # actuator WiFi credentials
 firmware/actuator/secrets.h
+firmware/display/secrets.h
+
+# placement-calibration backups (backend/placement.py)
+firmware/coordinates.*-*.json

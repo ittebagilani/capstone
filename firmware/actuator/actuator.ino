@@ -33,7 +33,8 @@
 // ---------- pins ----------
 const int SERVO_PIN = 27;
 const int MAGNET_PIN = 26;
-const int TOP_SWITCH_PIN = -1;            // reed/limit switch at the top of travel; -1 = not fitted
+const int TOP_SWITCH_PIN = 13;            // reed at the top of travel, to GND (internal pull-up); -1 = not fitted
+const unsigned long TOP_DEBOUNCE_MS = 5;   // must read closed this long before it counts (a noise blip won't stop UP)
 const bool TOP_SWITCH_ACTIVE_LOW = true;  // wired switch-to-GND with INPUT_PULLUP
 
 // ---------- network (iPhone hotspot is 172.20.10.0/28; the gantry is .10) ----------
@@ -98,10 +99,29 @@ void servoWriteUs(int us) {
 
 bool hasTopSwitch() { return TOP_SWITCH_PIN >= 0; }
 
-bool topSwitchClosed() {
-  if (!hasTopSwitch()) return false;
+bool topRaw() {
   bool level = digitalRead(TOP_SWITCH_PIN);
   return TOP_SWITCH_ACTIVE_LOW ? !level : level;
+}
+
+// Debounced state, updated every loop(). The gantry's reeds taught us one reading can't be
+// trusted (rig, 2026-12-01): a glitch here would stop UP early and zero in the wrong place.
+bool topStable = false;
+bool topLastRaw = false;
+unsigned long topRawSince = 0;
+
+void updateTopSwitch() {
+  if (!hasTopSwitch()) return;
+  bool raw = topRaw();
+  if (raw != topLastRaw) { topLastRaw = raw; topRawSince = millis(); }
+  if (raw != topStable && millis() - topRawSince >= TOP_DEBOUNCE_MS) {
+    topStable = raw;
+    out->println(topStable ? "TOP:CLOSED" : "TOP:open");   // live state for the calibration page
+  }
+}
+
+bool topSwitchClosed() {
+  return hasTopSwitch() && topStable;
 }
 
 void beginRun(int d, unsigned long ms, bool nudge) {
@@ -196,6 +216,7 @@ void printHelp() {
   out->println("m / n    magnet ON / OFF");
   out->println("p / ?    show tally / help");
   out->println("STORE n  save the current depth as height n (1-3), with speed + trim");
+  out->println("CLEAR    forget all stored heights");
   out->println("HEIGHTS  show stored heights");
   out->println("MARGIN ms  UP overrun past computed travel (no top switch)");
   out->println("--- Pi protocol ---");
@@ -229,6 +250,16 @@ bool handleProtocol(const String& verb, const String& arg, Print* src) {
   bool isProto = verb == "DOWN" || verb == "UP" || verb == "MAG_ON" || verb == "MAG_OFF" || verb == "DROP";
   if (!isProto) return false;
   if (src != &Serial) { Serial.print("[net] > "); Serial.print(verb); if (arg.length()) { Serial.print(" "); Serial.print(arg); } Serial.println(); }
+
+  // MAG_OFF / DROP are always honoured, even mid-move or mid-settle: turning the magnet off is
+  // the safe action, and refusing it with FAULT:busy left the magnet energised (rig, 2026-12-01).
+  // When busy, reply at once and leave the running op (and its own reply) untouched.
+  if ((verb == "MAG_OFF" || verb == "DROP") && (op != OP_NONE || dir != 0)) {
+    magnetOn = false;
+    digitalWrite(MAGNET_PIN, LOW);
+    protoReply(src, "OK");
+    return true;
+  }
 
   if (op != OP_NONE || dir != 0) { protoReply(src, "FAULT:busy"); return true; }
 
@@ -415,6 +446,14 @@ void handleLine(String line, Print* src) {
     printHeights();
     return;
   }
+  if (verb == "CLEAR") {                   // forget all stored heights (DOWN n then faults)
+    if (dir != 0) { out->println("Stop first (s)."); return; }
+    for (int i = 1; i <= NUM_HEIGHTS; i++) heightMs[i] = 0;
+    saveSettings();
+    out->println("All heights cleared.");
+    printHeights();
+    return;
+  }
   if (verb == "HEIGHTS") { printHeights(); return; }
   if (verb == "MARGIN") {
     long ms = arg.toInt();
@@ -496,7 +535,12 @@ void setup() {
   Serial.begin(115200);
   pinMode(MAGNET_PIN, OUTPUT);
   digitalWrite(MAGNET_PIN, LOW);           // magnet starts off
-  if (hasTopSwitch()) pinMode(TOP_SWITCH_PIN, INPUT_PULLUP);
+  if (hasTopSwitch()) {
+    pinMode(TOP_SWITCH_PIN, INPUT_PULLUP);
+    delay(TOP_DEBOUNCE_MS + 2);
+    topLastRaw = topStable = topRaw();     // settle the debounced state before the first use
+    topRawSince = millis();
+  }
   loadSettings();
   ledcAttach(SERVO_PIN, SERVO_FREQ, SERVO_RES);
   servoWriteUs(stopUs);
@@ -511,6 +555,7 @@ void setup() {
 }
 
 void loop() {
+  updateTopSwitch();
   pump(Serial, serialBuf, &Serial);
 #if WIFI_ENABLED
   serviceWifi();

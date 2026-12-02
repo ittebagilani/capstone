@@ -64,17 +64,35 @@ def open_camera(zoom: float = 1.0) -> Picamera2:
     return picam2
 
 
-def lock_settings(picam2: Picamera2) -> dict:
-    """Freeze the camera's current auto exposure / white balance / focus and save them.
-    Call with the board EMPTY, right before capturing the empty reference."""
+def measure_auto_settings(picam2: Picamera2) -> dict:
+    """Let auto exposure / white balance / focus settle on the current scene and return what
+    they chose, without locking anything. Board EMPTY: that's the scene the reference shows."""
+    ctrl = {"AeEnable": True, "AwbEnable": True}
+    if "AfMode" in picam2.camera_controls:
+        ctrl["AfMode"] = controls.AfModeEnum.Continuous
+    picam2.set_controls(ctrl)
+    time.sleep(SETTLE_S)
     md = picam2.capture_metadata()
     saved = {"ExposureTime": int(md["ExposureTime"]), "AnalogueGain": float(md["AnalogueGain"]),
              "ColourGains": [float(g) for g in md["ColourGains"]]}
     if "LensPosition" in md and "AfMode" in picam2.camera_controls:
         saved["LensPosition"] = float(md["LensPosition"])
-    SETTINGS_PATH.write_text(json.dumps(saved, indent=2))
-    apply_locked_settings(picam2)
     return saved
+
+
+def lock_settings(picam2: Picamera2, settings: dict | None = None) -> dict:
+    """Freeze exposure / white balance / focus and save them as the active settings: the
+    camera's current auto values if `settings` is None (call with the board EMPTY, right
+    before capturing the empty reference), else the given ones (a lighting profile's)."""
+    if settings is None:
+        md = picam2.capture_metadata()
+        settings = {"ExposureTime": int(md["ExposureTime"]), "AnalogueGain": float(md["AnalogueGain"]),
+                    "ColourGains": [float(g) for g in md["ColourGains"]]}
+        if "LensPosition" in md and "AfMode" in picam2.camera_controls:
+            settings["LensPosition"] = float(md["LensPosition"])
+    SETTINGS_PATH.write_text(json.dumps(settings, indent=2))
+    apply_locked_settings(picam2)
+    return settings
 
 
 def apply_locked_settings(picam2: Picamera2) -> bool:

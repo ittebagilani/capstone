@@ -157,6 +157,8 @@ async def test_actuator_fault_becomes_an_error_envelope_and_stops_the_program():
     result = await executor.execute(E2E4, move_id="m2")
     assert result == {
         "type": "move_complete", "move_id": "m2", "status": "error", "error": "pickup_failed",
+        # for the HMI: what failed, at which step, over which square
+        "detail": "MAG_ON faulted: pickup_failed (step 4/9: actuator MAG_ON, grip e2)",
     }
     # Stopped at the fault: the destination move was never sent.
     assert "G1 X216.000 Y168.000 F6000" not in gantry.written

@@ -43,6 +43,16 @@ class FluidNCLink:
         self.transport = transport
         self.config = config or MotionConfig()
         self._lock = asyncio.Lock()
+        #: Callbacks `(line)` for FluidNC's non-status output (`[MSG:...]`, `ALARM:n`, `error:n`):
+        #: the bench page's log and its driver check read them.
+        self.listeners: list = []
+
+    def _note(self, line: str) -> None:
+        for cb in self.listeners:
+            try:
+                cb(line)
+            except Exception:
+                log.exception("gantry listener failed")
 
     async def open(self) -> None:
         await self.transport.open()
@@ -79,6 +89,17 @@ class FluidNCLink:
         await self._reconnect()
         return await op()
 
+    async def _realtime(self, ch: str) -> None:
+        """`?` / Ctrl-X without a newline. `?\\n` makes FluidNC answer the empty line with an
+        extra `ok`, which the next send() then takes as its own acknowledgement: commands
+        "complete" before FluidNC starts them (rig, 2026-12-01: `$HY` returned at once).
+        Transports without write_realtime (test fakes) fall back to write_line."""
+        write = getattr(self.transport, "write_realtime", None)
+        if write is not None:
+            await write(ch)
+        else:
+            await self.transport.write_line(ch)
+
     async def _drain(self) -> None:
         while True:
             try:
@@ -86,6 +107,7 @@ class FluidNCLink:
             except (asyncio.TimeoutError, TimeoutError):
                 return
             log.debug("gantry banner: %s", line)
+            self._note(line)
 
     async def send(self, line: str) -> None:
         """Write one line and block until FluidNC acknowledges it with `ok`.
@@ -113,6 +135,8 @@ class FluidNCLink:
             except (asyncio.TimeoutError, TimeoutError):
                 raise GantryError(f"no `ok` for {sent!r} within {timeout}s", "gantry_timeout") from None
             log.debug("gantry < %s", reply)
+            if not reply.startswith("<") and reply != "ok":
+                self._note(reply)
             if reply == "ok":
                 return
             if reply.startswith("error:"):
@@ -124,7 +148,7 @@ class FluidNCLink:
     async def status(self) -> str:
         """One real-time status query. `?` is a real-time command — no newline, no `ok`."""
         async def op():
-            await self.transport.write_line("?")
+            await self._realtime("?")
             deadline = asyncio.get_running_loop().time() + self.config.ack_timeout_s
             while True:
                 remaining = deadline - asyncio.get_running_loop().time()
@@ -167,7 +191,7 @@ class FluidNCLink:
     async def report(self) -> dict:
         """Full status: {"state", "mpos": (x, y), "pn": switches reading triggered, e.g. "XY"}."""
         async with self._lock:
-            await self.transport.write_line("?")
+            await self._realtime("?")
             deadline = asyncio.get_running_loop().time() + self.config.ack_timeout_s
             while True:
                 remaining = deadline - asyncio.get_running_loop().time()
@@ -178,7 +202,11 @@ class FluidNCLink:
                 except (asyncio.TimeoutError, TimeoutError):
                     raise GantryError("no status report from FluidNC", "gantry_timeout") from None
                 if STATUS_RE.match(reply):
+                    log.debug("gantry < %s", reply)
                     break
+                log.debug("gantry < %s (while waiting for status)", reply)
+                if reply != "ok":
+                    self._note(reply)
         fields = reply.strip("<>").split("|")
         out = {"state": fields[0].split(":")[0], "mpos": (0.0, 0.0), "pn": ""}
         for f in fields[1:]:
@@ -200,8 +228,16 @@ class FluidNCLink:
         Never moves the other axis first. Rig, 2026-11-30: a move-off step to X 30 put the
         head where the carriage magnet misses the Y reed, so Y homing ran into the frame.
         """
-        from motion.homing import Homer  # homing imports this module
+        from motion.homing import HOME_POSE, Homer  # homing imports this module
 
+        rep = await self.report()
+        x, y = rep["mpos"]
+        if rep["state"] == "Idle" and abs(x - HOME_POSE[0]) <= 1.5 and abs(y - HOME_POSE[1]) <= 1.5:
+            # Still where a successful home left it, this power-on: a reboot or reset puts
+            # FluidNC in Alarm at 0,0, and an unhomed `$X` + jog can't land on exactly 5,10.
+            # Reed readings are NOT the test: they read closed falsely (rig, 2026-12-01).
+            log.info("already homed (Idle at X%.2f Y%.2f): skipping homing", x, y)
+            return {}
         return await Homer(self).home_all()
 
     async def home_axis(self, axis: str) -> None:
@@ -239,7 +275,7 @@ class FluidNCLink:
     async def restart(self, boot_s: float = 6.0) -> None:
         """Reboot FluidNC (`$Bye`) and reconnect. Clears stuck alarms and stale switch states."""
         async with self._lock:
-            await self.transport.write_line("\x18")
+            await self._realtime("\x18")
             await asyncio.sleep(1.0)
             await self.transport.write_line("$Bye")
             await asyncio.sleep(0.5)

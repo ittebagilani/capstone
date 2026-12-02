@@ -21,13 +21,14 @@ from vision.squares import slice_squares
 SYMBOL = {"empty": ".", "white": "W", "black": "B"}
 
 
-def square_numbers(warped: np.ndarray, ref: np.ndarray) -> list[tuple[float, float]]:
-    """(changed fraction, brightness ratio) per square — the two values classify() thresholds."""
+def square_numbers(warped: np.ndarray, ref: np.ndarray, offsets=None) -> list[tuple[float, float]]:
+    """(changed fraction, brightness ratio) per square — the two values classify() thresholds.
+    `offsets`: the parallax crop shifts scan() uses (live.offsets())."""
     lv_all, rf_all = _gain_matched(warped, ref), ref.astype(np.float32)
     lum = lambda img: img @ np.float32([0.114, 0.587, 0.299])
     light = _local_light_level([float(lum(s).mean()) for s in slice_squares(rf_all)])
     out = []
-    for i, (lv, rf) in enumerate(zip(slice_squares(lv_all), slice_squares(rf_all))):
+    for i, (lv, rf) in enumerate(zip(slice_squares(lv_all, offsets=offsets), slice_squares(rf_all, offsets=offsets))):
         changed = np.linalg.norm(lv - rf, axis=2) > PIXEL_DIFF
         ratio = float(lum(lv)[changed].mean()) / light[i] if changed.any() else float("nan")
         out.append((float(changed.mean()), ratio))
@@ -53,7 +54,7 @@ def main():
         print(f"  {rank + 1} {row}")
     print(f"\nthresholds: changed > {OCCUPIED_FRAC} = occupied, ratio > {WHITE_RATIO} = white")
     print("square  label  conf   changed  ratio")
-    for i, (frac, ratio) in enumerate(square_numbers(warped, ref)):
+    for i, (frac, ratio) in enumerate(square_numbers(warped, ref, live.offsets())):
         label, conf = scan["squares"][i], scan["confidence"][i]
         if label != "empty" or conf < 0.95:
             print(f"  {chess.square_name(i)}    {label:5}  {conf:.2f}   {frac:.3f}    {ratio:.2f}")

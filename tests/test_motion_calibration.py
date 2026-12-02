@@ -124,8 +124,22 @@ def test_graveyard_marks_shift_only_that_side():
     before = {k: list(v) for k, v in data["graveyard"].items()}
     w8 = before["white_8"]
     offsets = apply_graveyard_marks(data, {"white_8": (w8[0] - 3.0, w8[1])})   # white strip 3 mm short in X
-    assert offsets == {"white": (-3.0, 0.0)}
+    assert offsets == {"white": (-3.0, 0.0), "white_1-8": (-3.0, 0.0)}
     assert all(data["graveyard"][k][0] == pytest.approx(v[0] - 3.0) for k, v in before.items() if k.startswith("white"))
     assert all(data["graveyard"][k] == v for k, v in before.items() if k.startswith("black"))
     with pytest.raises(ValueError, match="unknown"):
         apply_graveyard_marks(data, {"white_99": (0, 0)})
+
+
+def test_each_graveyard_column_follows_its_own_marks():
+    """Rig, 2026-12-02: inner black column marked 1.5 mm toward X-, outer one wanted +1."""
+    from motion.calibration import apply_graveyard_marks
+
+    data = build_table(square_corners(origin=(90.0, 40.0), pitch=35.0), graveyard_columns=2, graveyard_side="both")
+    before = {k: list(v) for k, v in data["graveyard"].items()}
+    b1, b12 = before["black_1"], before["black_12"]
+    apply_graveyard_marks(data, {"black_1": (b1[0] - 1.5, b1[1]), "black_12": (b12[0] + 1.0, b12[1])})
+    for k, v in before.items():
+        if k.startswith("black_"):
+            dx = -1.5 if int(k.split("_")[1]) <= 8 else 1.0
+            assert data["graveyard"][k][0] == pytest.approx(v[0] + dx), k

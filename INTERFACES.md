@@ -150,6 +150,11 @@ shortest stroke), so an older sender still works and never drives the magnet int
 `status` is `"ok"` or `"error"`; if `"error"`, `error` is a short string (e.g.
 `"pickup_failed"`, `"limit_switch_fault"`) the backend surfaces to the frontend.
 
+Optional `detail` (added Dec 2, additive): plain-language account of the fault for the HMI —
+the controller's own words, the step, and the square, e.g.
+`"MAG_ON faulted: pickup_failed (step 4/9: actuator MAG_ON, grip e7)"`. `error` stays the
+machine code; nothing may branch on `detail`.
+
 An `"error"` puts the backend into `error` → `recovery`: the move stopped part-way, so the
 physical board no longer matches the stored position and a human has to restore it. Stored
 state stays authoritative either way. Strings the motion layer emits today:
@@ -271,6 +276,10 @@ handler with a serial-line reader and everything else stays.
 - `message`: human-readable string for the status banner, backend decides exact wording.
 - `human_color`: `"white"` | `"black"` — which side the human plays; the HMI flips the board
   for black. Added Oct 22.
+- `problem_squares`: list of square names the message is about (e.g. `["b1", "d2"]`), empty
+  when nothing is wrong. The HMI outlines them. Added Dec 2. On `error`/`recovery` the
+  `message` says exactly what is wrong (`backend/diagnose.py`): the illegal move and why,
+  or which squares the camera reads differently from the stored position.
 
 The backend sends one `state_update` on connect (`idle` until a game starts).
 
@@ -284,6 +293,7 @@ The backend sends one `state_update` on connect (`idle` until a game starts).
 | `{"type": "recovery_confirm"}` | `recovery` | Board restored — re-scan |
 | `{"type": "set_difficulty", "level": 7}` | any time | 1–10, next engine move |
 | `{"type": "recalibrate"}` | `idle`, board **empty** | Re-detect markers, save homography + empty reference |
+| `{"type": "save_lighting", "name": "lamps"}` | `idle`, board **empty** | Save a lighting profile (empty reference + locked camera settings) for the current light. `scan()` switches to the closest profile by itself (Dec 2) |
 | `{"type": "debug_move", "uci": "e2e4"}` | `waiting_human`, fake vision only | Simulates the human moving a piece |
 
 After every robot move the backend re-scans and compares against the stored position; a

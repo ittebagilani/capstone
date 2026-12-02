@@ -17,6 +17,8 @@ import chess
 import cv2
 
 from vision.classifier import BLACK, EMPTY, WHITE, classify, vote
+from vision.geometry import camera_pose, lean_offsets
+from vision.homography import load_homography
 
 LABELS = (EMPTY, WHITE, BLACK)
 
@@ -60,8 +62,9 @@ class Tally:
         return "\n".join(lines)
 
 
-def evaluate(session: Path) -> tuple[Tally, Tally, list[str]]:
-    """(voted tally, single-frame tally, misread lines) for one session directory."""
+def evaluate(session: Path, offsets=None) -> tuple[Tally, Tally, list[str]]:
+    """(voted tally, single-frame tally, misread lines) for one session directory.
+    `offsets`: per-square parallax crop shifts (vision/geometry.py); None = square centres."""
     reference = cv2.imread(str(session / "reference.png"))
     if reference is None:
         raise FileNotFoundError(session / "reference.png")
@@ -69,7 +72,7 @@ def evaluate(session: Path) -> tuple[Tally, Tally, list[str]]:
     for line in (session / "labels.jsonl").read_text().splitlines():
         shot = json.loads(line)
         truth = expected_squares(shot["white"], shot["black"])
-        frames = [classify(cv2.imread(str(session / f)), reference) for f in shot["frames"]]
+        frames = [classify(cv2.imread(str(session / f)), reference, offsets) for f in shot["frames"]]
         for squares, _ in frames:
             single.add(truth, squares)
         squares, confidence = vote(frames)
@@ -84,8 +87,16 @@ def evaluate(session: Path) -> tuple[Tally, Tally, list[str]]:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("session", type=Path)
+    ap.add_argument("--no-parallax", action="store_true",
+                    help="sample square centres, as before the Dec 2 parallax correction")
     args = ap.parse_args()
-    voted, single, misreads = evaluate(args.session)
+    homography = load_homography()
+    offsets = None
+    if not args.no_parallax and homography is not None:
+        pose = camera_pose(homography)  # the session must be from the current calibration
+        offsets = lean_offsets(pose)
+        print(f"parallax correction on: {pose.describe()}\n")
+    voted, single, misreads = evaluate(args.session, offsets)
     print(voted.report("3-frame vote (scan())"))
     print()
     print(single.report("single frame"))

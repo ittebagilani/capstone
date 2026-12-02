@@ -25,8 +25,8 @@ COLOURS = {WHITE: (60, 200, 60), BLACK: (200, 60, 200)}  # BGR
 
 
 def render(warped, ref):
-    squares, confidence = classify(warped, ref)
-    numbers = square_numbers(warped, ref)
+    squares, confidence = classify(warped, ref, live.offsets())
+    numbers = square_numbers(warped, ref, live.offsets())
     out = warped.copy()
     for i in range(64):
         x0, y0 = (i % 8) * CELL, (7 - i // 8) * CELL

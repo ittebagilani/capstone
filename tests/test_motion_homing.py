@@ -95,7 +95,15 @@ class Machine:
     async def close(self):
         pass
 
+    async def write_realtime(self, ch: str) -> None:
+        await self._handle(ch)
+
     async def write_line(self, line: str) -> None:
+        await self._handle(line)
+        if line in ("?", "\x18"):
+            self.out.append("ok")       # real FluidNC answers the trailing empty line with `ok`
+
+    async def _handle(self, line: str) -> None:
         self.written.append(line)
         if line == "?":
             if self.silent_polls:
@@ -154,7 +162,7 @@ def assert_homed(m: Machine) -> None:
     assert m.homed == {"X", "Y"} and m.state == "Idle"
     assert m.mpos("X") == pytest.approx(PULLOFF["X"], abs=0.01)
     assert m.mpos("Y") == pytest.approx(PULLOFF["Y"], abs=0.01)
-    assert m.soft == {"X": True, "Y": True}
+    assert m.soft == {"X": False, "Y": True}  # X is checked on the Pi (MotionConfig.x_range_mm)
     for a in "XY":   # never overran a switch by more than one seek step (frame is past that)
         assert m.min_phys[IDX[a]] >= m.trig[a] - HomingConfig().seek_step_mm - 1e-6
 
@@ -200,13 +208,13 @@ async def test_stale_reading_reboots_fluidnc_once_then_homes():
 
 
 @pytest.mark.asyncio
-async def test_stale_reading_after_reboot_raises():
+async def test_stale_reading_that_survives_every_reboot_raises():
     m = Machine()
     m.stuck.add("X")
     m.stuck_after_reboot.add("X")
     with pytest.raises(GantryError, match="stale"):
         await home(m)
-    assert m.written.count("$Bye") == 1
+    assert m.written.count("$Bye") == HomingConfig().max_reboots
 
 
 @pytest.mark.asyncio
@@ -272,6 +280,51 @@ async def test_link_home_runs_the_verified_procedure_even_when_idle():
     """Unlocking ($X) leaves FluidNC Idle without homing; home() must not trust Idle."""
     m = Machine()
     m.state = "Idle"
+    link = FluidNCLink(m)
+    await link.open()
+    await link.home()
+    assert_homed(m)
+
+
+@pytest.mark.asyncio
+async def test_status_query_does_not_leave_a_stray_ok_for_the_next_command():
+    """Rig, 2026-12-01: `?\\n` made FluidNC answer the empty line with `ok`; the next send()
+    took it as its acknowledgement, so `$HY` "finished" instantly and the homing check ran
+    while FluidNC was still homing. A command FluidNC hasn't acknowledged must not return."""
+    from motion.config import MotionConfig
+
+    class Busy(Machine):
+        async def _handle(self, line):
+            if line == "$HY":
+                self.written.append(line)       # homing: no `ok` until it ends (never, here)
+                return
+            await super()._handle(line)
+
+    m = Busy()
+    link = FluidNCLink(m, MotionConfig(ack_timeout_s=0.05))
+    await link.open()
+    await link.status()
+    await link.report()
+    with pytest.raises(GantryError, match="no `ok`"):
+        await link.send("$HY")
+
+
+@pytest.mark.asyncio
+async def test_link_home_skips_when_still_at_the_home_pose():
+    m = Machine()
+    await home(m)
+    n = len(m.written)
+    link = FluidNCLink(m)
+    await link.open()
+    assert await link.home() == {}
+    assert not any(w.startswith(("$J", "$H")) for w in m.written[n:])
+
+
+@pytest.mark.asyncio
+async def test_link_home_rehomes_after_a_jog_or_reboot():
+    m = Machine()
+    await home(m)
+    m.move("X", m.phys[0] + 20)               # jogged away
     link = FluidNCLink(m)
     await link.open()
     await link.home()

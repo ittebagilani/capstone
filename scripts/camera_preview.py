@@ -28,7 +28,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "gantry_tools"))
 import gantry as fluidnc  # gantry_tools/gantry.py: connect/send_line/wait_idle/status
 from motion.coordinates import CoordinateTable
 from vision.camera import SETTINGS_PATH, lock_settings, open_camera
+from vision import lighting
 from vision.classifier import classify, vote
+from vision.geometry import camera_pose, lean_offsets
 from vision.homography import load_homography
 from vision.reference import load_reference, save_reference
 from vision.homography import A1_CORNERS, DETECTOR, WHITE_EDGES, homography_from_board, save_homography, warp
@@ -187,7 +189,7 @@ button.on{outline:2px solid var(--ink)}.ok{color:var(--ok);font-weight:600}.bad{
 <img id="check" alt="" style="display:none;max-width:520px">
 
 <h3 style="margin:22px 0 6px">Reference and test scan</h3>
-<div class="row"><button id="ref">Capture empty reference</button>
+<div class="row"><input id="lightname" value="default" size="12" title="lighting profile name, e.g. lamps, daylight, dim"><button id="ref">Capture empty reference</button>
  <span class="mute">board empty, gantry head out of view</span> <span id="refmsg" class="mute"></span></div>
 <div class="row"><button id="scan">Test scan</button> <span id="scanmsg" class="mute"></span></div>
 <div class="row" style="align-items:flex-start">
@@ -224,7 +226,7 @@ document.getElementById('cal').onclick=async()=>{const m=document.getElementById
  m.textContent=r.message;m.className=r.ok?'ok':'bad';
  const c=document.getElementById('check');if(r.ok){c.src='/check.jpg?'+Date.now();c.style.display='block'}};
 document.getElementById('ref').onclick=async()=>{const m=document.getElementById('refmsg');m.textContent='capturing...';
- const r=await (await fetch('/api/reference',{method:'POST'})).json();m.textContent=r.message;m.className=r.ok?'ok':'bad';
+ const r=await (await fetch('/api/reference?name='+encodeURIComponent(document.getElementById('lightname').value),{method:'POST'})).json();m.textContent=r.message;m.className=r.ok?'ok':'bad';
  if(r.ok){const i=document.getElementById('refimg');i.src='/img/reference.jpg?'+Date.now();i.style.display='block'}};
 document.getElementById('scan').onclick=async()=>{const m=document.getElementById('scanmsg');m.textContent='scanning...';
  const r=await (await fetch('/api/scan',{method:'POST'})).json();
@@ -273,9 +275,10 @@ def _recent_frames(n: int, gap: float = 0.07) -> list:
 
 
 @app.post("/api/reference")
-def capture_reference():
-    """Average 8 frames, warp with the saved calibration, save as the empty reference.
-    Board must be EMPTY and the gantry head out of view."""
+def capture_reference(name: str = "default"):
+    """Average 8 frames, warp with the saved calibration, save as the empty reference and as
+    lighting profile `name` (vision/lighting.py; same name overwrites). Board must be EMPTY
+    and the gantry head out of view. One per lighting condition the game should cope with."""
     hom = load_homography()
     if hom is None:
         return {"ok": False, "message": "calibrate first (no vision/calibration.json)"}
@@ -295,8 +298,9 @@ def capture_reference():
     mean = np.mean([f.astype(np.float32) for f in frames], axis=0).round().astype(np.uint8)
     warped = warp(mean, hom)
     save_reference(warped)
+    lighting.save_profile(name, warped, saved, hom)
     IMAGES["reference"] = cv2.imencode(".jpg", warped)[1].tobytes()
-    return {"ok": True, "message": f"saved vision/empty_reference.png from {len(frames)} frames; camera settings locked "
+    return {"ok": True, "message": f"saved lighting profile '{lighting.safe_name(name)}' from {len(frames)} frames; camera settings locked "
             f"(exposure {saved['ExposureTime']} us, gain {saved['AnalogueGain']:.2f})"}
 
 
@@ -308,7 +312,8 @@ def test_scan():
         return {"ok": False, "message": "calibrate and capture the empty reference first"}
     frames = _recent_frames(3)
     warped = [warp(f, hom) for f in frames]
-    squares, conf = vote([classify(w, ref) for w in warped])
+    offsets = lean_offsets(camera_pose(hom))  # same parallax correction as scan()
+    squares, conf = vote([classify(w, ref, offsets) for w in warped])
     img = warped[-1].copy()
     for i, (lab, c) in enumerate(zip(squares, conf)):
         file, rank = i % 8, i // 8

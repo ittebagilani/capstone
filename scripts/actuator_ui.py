@@ -11,6 +11,7 @@ Only one program can hold the link: stop the backend, and close `nc` / Serial Mo
 """
 import argparse
 import queue
+import re
 import sys
 import threading
 import time
@@ -34,6 +35,23 @@ log: deque[tuple[int, str]] = deque(maxlen=300)
 log_seq = 0
 acks: "queue.Queue[str]" = queue.Queue()
 PROTOCOL_TIMEOUT_S = 20
+
+
+#: Top reed as last reported: "closed", "open", "not fitted" or None (unknown yet).
+top_state: str | None = None
+
+
+def note_top(line: str) -> None:
+    """Firmware prints TOP:CLOSED / TOP:open on every debounced change, and the status reply
+    has 'top switch: fitted, CLOSED|open' or 'not fitted'."""
+    global top_state
+    low = line.lower()
+    if "top:closed" in low or "fitted, closed" in low:
+        top_state = "closed"
+    elif "top:open" in low or "fitted, open" in low:
+        top_state = "open"
+    elif "top switch: not fitted" in low:
+        top_state = "not fitted"
 
 
 def add_log(text: str) -> None:
@@ -78,6 +96,7 @@ def reader() -> None:
             if not line:
                 continue
             add_log(f"< {line}")
+            note_top(line)
             if line == "OK" or line.startswith("FAULT:"):
                 acks.put(line)
 
@@ -147,7 +166,8 @@ KEYS = set("FRud0+-.,[]mnp?")
 @app.post("/api/key/{key}")
 def api_key(key: str):
     """Calibration keys and STORE: fire and forget, replies show up in the log."""
-    if key not in KEYS and key not in ("STORE 1", "STORE 2", "STORE 3", "HEIGHTS"):
+    if (key not in KEYS and key not in ("STORE 1", "STORE 2", "STORE 3", "HEIGHTS", "CLEAR")
+            and not re.fullmatch(r"MARGIN \d{1,4}", key)):
         raise HTTPException(400, f"unknown key {key!r}")
     if send_lock.locked():
         raise HTTPException(409, "busy: wait for the running command, or Stop")
@@ -163,7 +183,7 @@ def api_stop():
 
 @app.get("/api/log")
 def api_log(since: int = 0):
-    return {"seq": log_seq, "lines": [t for i, t in log if i > since]}
+    return {"seq": log_seq, "lines": [t for i, t in log if i > since], "top": top_state}
 
 
 # ---- fake ESP32 for --sim -----------------------------------------------------------------
@@ -260,10 +280,12 @@ button.sm{padding:7px 8px;font-size:13px}button:disabled{opacity:.4}
 
 <div class="card"><b>Fine controls</b> <span class="mute">(calibration)</span>
  <div class="grid">
+  <div id="toplamp" style="grid-column:1/-1;padding:10px;border-radius:8px;border:2px solid #888;text-align:center;font-weight:600;margin-bottom:6px">Top reed: unknown (press Status)</div>
   <button class="sm" onclick="key('F')">▲ nudge</button><button class="sm" onclick="key('u')">▲ run</button><button class="sm" onclick="key('0')">Set top here</button>
   <button class="sm" onclick="key('R')">▼ nudge</button><button class="sm" onclick="key('d')">▼ run</button><button class="sm" onclick="key('p')">Status</button>
   <button class="sm" onclick="key(',')">nudge shorter</button><button class="sm" onclick="key('.')">nudge longer</button><button class="sm" onclick="key('HEIGHTS')">Heights</button>
-  <button class="sm" onclick="key('m')">Magnet ON</button><button class="sm" onclick="key('n')">Magnet OFF</button><span></span>
+  <button class="sm" onclick="key('m')">Magnet ON</button><button class="sm" onclick="key('n')">Magnet OFF</button><button class="sm" onclick="if(confirm('Forget all three stored heights?'))key('CLEAR')">Clear heights</button>
+  <span class="mute">UP margin (ms past the top on Home)</span><input id="margin" type="number" min="0" max="3000" value="300" style="width:80px"><button class="sm" onclick="key('MARGIN '+document.getElementById('margin').value)">Set margin</button>
   <button class="sm" onclick="store(1)">Save as 1</button><button class="sm" onclick="store(2)">Save as 2</button><button class="sm" onclick="store(3)">Save as 3</button>
  </div>
  <div class="mute" style="margin-top:6px">To set a height: ▲ run, STOP, Set top here. Then ▼ until the magnet touches that piece's crown, Save as n.
@@ -281,7 +303,11 @@ async function act(url){if(busy)return;lock(true);msg('moving...');
 async function key(k){try{await post('/api/key/'+encodeURIComponent(k))}catch(e){msg(e.message,true)}}
 async function store(n){if(confirm('Save the current depth as height '+n+'?'))key('STORE '+n)}
 async function stopNow(){try{msg((await post('/api/stop')).note)}catch(e){msg(e.message,true)}}
-async function poll(){try{const j=await (await fetch('/api/log?since='+since)).json();since=j.seq;
+function topLamp(t){const el=document.getElementById('toplamp');if(!el)return;
+ const m={closed:['Top reed: CLOSED (at the top)','#1f8a4c','#fff'],open:['Top reed: open','transparent',''],
+  'not fitted':['Top reed: not fitted in this firmware','transparent','']}[t]||['Top reed: unknown (press Status)','transparent',''];
+ el.textContent=m[0];el.style.background=m[1];el.style.color=m[2];el.style.borderColor=t==='closed'?'#1f8a4c':'#888'}
+async function poll(){try{const j=await (await fetch('/api/log?since='+since)).json();since=j.seq;topLamp(j.top);
  if(j.lines.length){const el=document.getElementById('log');el.textContent+=j.lines.join('\\n')+'\\n';el.scrollTop=el.scrollHeight}}catch(e){}}
 setInterval(poll,300);
 </script></body></html>"""

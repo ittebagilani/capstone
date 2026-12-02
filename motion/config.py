@@ -20,6 +20,14 @@ class MotionConfig:
     #: and makes the emitted G-code self-describing.
     travel_feed_mm_min: float = 6000.0
 
+    #: Where the head may go, gantry mm (0 = switch trigger). Checked on the Pi for every move
+    #: (compile_actions) and every homed bench jog. X's limit lives here, not in FluidNC: homing
+    #: toward X- makes FluidNC's soft-limit minimum the home pose (5 mm past the trigger), and
+    #: the outer black graveyard column is at -4..-6. Rig, 2026-12-02: the head reached -6
+    #: cleanly with FluidNC's X soft limits off. Y keeps FluidNC's limit as well.
+    x_range_mm: tuple[float, float] = (-8.0, 455.0)
+    y_range_mm: tuple[float, float] = (10.0, 330.0)
+
     #: Seconds to wait for a single `ok` from FluidNC before declaring the link dead.
     ack_timeout_s: float = 5.0
 

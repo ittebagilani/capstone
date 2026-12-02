@@ -288,6 +288,7 @@ pytest tests/test_inference.py::test_en_passant   # one test
 pytest -k "not stockfish"               # skip anything needing the stockfish binary on PATH
 
 uvicorn backend.app:app --host 0.0.0.0  # backend + built HMI at http://<pi>:8000/ (?dev = simulate moves)
+                                        # bench page at http://<pi>:8000/bench — reed lamps, gantry jog/home/reboot, actuator controls, same links as the game
 CXRA_VISION=real uvicorn backend.app:app --host 0.0.0.0   # use the Pi camera instead of FakeVision
 (cd frontend && npm install && npm run build)               # rebuild the HMI after frontend changes
 
@@ -297,15 +298,20 @@ python gantry_tools/calibrate_ui.py [--host 172.20.10.10]     # web page :8001 �
 python gantry_tools/homing_ui.py --host 172.20.10.10          # web page :8002 — live reed lamps, hold-to-jog, $H/$HY/$HX, switch-edge map
 CXRA_MOTION=real CXRA_GANTRY=172.20.10.10 CXRA_ACTUATOR=sim uvicorn backend.app:app --host 0.0.0.0   # real gantry, logged actuator
 CXRA_MOTION=real CXRA_GANTRY=172.20.10.10 CXRA_ACTUATOR=172.20.10.11 uvicorn backend.app:app --host 0.0.0.0   # both ESP32s over WiFi
+# add CXRA_KEEP_HOME=1 to a restart while the gantry ESP32 stays powered: keeps its home if FluidNC is Idle (not after $X)
 nc 172.20.10.11 23                     # talk to the actuator ESP32 by hand (DOWN 2, UP, p, ?)
 python gantry_tools/make_coordinates.py --h8 X Y --pitch 35   # regenerate firmware/coordinates.json
 python gantry_tools/show_gcode.py e2e4       # print the exact machine program for one move
 python gantry_tools/show_gcode.py --fen "<fen>" e1g1 --gcode-only > move.nc
 
+PYTHONPATH=. python scripts/tft_demo.py 172.20.10.12   # cycle every screen on the table-side TFT ESP32 (firmware/display/)
+CXRA_TFT=172.20.10.12 uvicorn backend.app:app --host 0.0.0.0   # TFT follows the game (add to any line above)
 PYTHONPATH=. python scripts/scan_once.py           # one live scan + the numbers behind each square
 PYTHONPATH=. python scripts/live_view.py           # live per-square overlay (needs display)
 PYTHONPATH=. python vision/capture_samples.py      # labelled scans through the real scan() pipeline
-PYTHONPATH=. python vision/evaluate.py vision/samples/<session>   # board/square accuracy + confusion
+PYTHONPATH=. python vision/evaluate.py vision/samples/<session>   # board/square accuracy + confusion (--no-parallax = old centre crops)
+# lighting profiles: board EMPTY, then HMI "Save current lighting", or camera_preview.py "Capture empty reference" with a name
+# every scan's warped frame is kept in logs/frames/<scan_id>.png (last 300) — match scan_id in logs/scans.jsonl
 ```
 
 Motion defaults to simulated (`CXRA_MOTION=sim`): every move is compiled to real G-code and
@@ -607,7 +613,7 @@ Since a premade frame is likely, **the machine's work area should gate square si
 reverse. Resolve before ordering. Magnet-vs-spacing math at 40mm is the outstanding analysis.
 
 **Prototype board in use (Nov 24):** **35 mm squares** (280 mm board; was 32.5 mm on Nov 19), camera ~45 cm
-above. Not confirmed final. If it becomes final, log it here and in INTERFACES.md and tell Alex,
+above (Dec 2: the cached homography puts it at ~65 cm over c7 — tape-measure and record). Not confirmed final. If it becomes final, log it here and in INTERFACES.md and tell Alex,
 since `coordinates.json` depends on it. Vision is unaffected (homography works in square units).
 Markers for this board: `PYTHONPATH=. python vision/generate_board.py --square-mm 35`; the
 loose 40 mm tiles from `generate_markers.py` are superseded.
@@ -709,5 +715,9 @@ a decision that lives only in someone's head will be re-litigated in week 10.
 | Square classifier (baseline) | Diff each square against a warped empty-board reference | Lighting falls off across the board (light h-file square darker than green a-file one); no fixed HSV cut works. |
 | Robot move verification  | Re-scan after every gantry move, mismatch → RECOVERY  | A dropped piece otherwise surfaces a turn later as a baffling "illegal" human move.                  |
 | HMI hosting              | Vite build served by FastAPI at `/`                   | One process at boot, no internet needed on demo day.                                                   |
-
-
+| Table-side TFT (Dec 1)   | ST7735 on its own ESP32 under the board, WiFi TCP :23 at `172.20.10.12`; Pi sends `SCREEN <NAME>\|fields` lines | Panel can't be wired to the Pi. The Pi picks the screen from the same `state_update`s as the HMI (moves recovered by FEN diff, wire contract unchanged); the ESP only draws. Lines, not pixels: ~40 B vs 40 KB per screen. Heartbeat re-send every 3 s. `CXRA_TFT=<host>\|off`. |
+| Lighting (Dec 2)         | Several empty-board lighting profiles (`vision/lighting/<name>/`: reference + locked camera settings); `scan()` switches to the best-fitting one itself | One frozen reference only holds while the room looks like it did. A global gain can't undo light that moves across the board. Each profile records its homography and is ignored after a recalibration. |
+| Parallax (Dec 2)         | Each square is sampled where a point 25 mm above its centre appears (`vision/geometry.py`), not at its flat centre | The camera is over ~c7 at ~65 cm (from the homography, f = Camera Module 3 spec). Tall back-rank pieces image ~half a square toward rank 1: vacated d1 kept reading white after Qd2, pieces read empty. Put a tape-measured height in `vision/geometry.json` to replace the estimate. |
+| Error messages (Dec 2)   | `backend/diagnose.py` explains every failed scan; `state_update.problem_squares` + `move_complete.detail` (both optional, additive) | "Board doesn't match any legal move" didn't say whether it was an illegal move or a misread, or where. The HMI replaces ERROR with RECOVERY in one tick, so the detail rides on RECOVERY too. |
+| Bench page (Dec 2)       | `/bench` inside the game server, sharing its FluidNC + actuator links; `MotionExecutor.op_lock` serialises bench actions and game moves. Homing moved from server start to New game | The actuator ESP32 takes one TCP client, so a separate bench process and the game can't both hold it. A homing fault at boot used to kill the server (HMI and bench gone); now it's a message, fixed from /bench. |
+| X travel limit (Dec 2)   | FluidNC X soft limit off; the Pi checks every move (`MotionConfig.x_range_mm` -8..455, in `compile_actions`) and every homed bench jog. Y keeps FluidNC's limit too | Homing toward X- makes FluidNC's minimum the home pose (+5 mm past the trigger); the outer black graveyard column is at -4..-6 and the head reaches -6 cleanly (tested with limits off). Moving the switch would mean recalibrating everything. Bench "Limits OFF" drops the Pi check too, for exploring |

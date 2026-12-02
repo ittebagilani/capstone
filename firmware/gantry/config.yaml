@@ -43,7 +43,9 @@ axes:
     max_rate_mm_per_min: 3600
     acceleration_mm_per_sec2: 100
     max_travel_mm: 450      # VERIFY: measure; must cover board + graveyard (437.5 mm in coordinates.json)
-    soft_limits: true
+    soft_limits: false      # 2026-12-02: FluidNC's minimum would be the home pose (+5), but the outer
+                            # black graveyard column is at -4..-6. The Pi checks X instead
+                            # (motion/config.py x_range_mm). The head reached -6 cleanly.
     homing:
       cycle: 2              # sketch homes Y first, then X. CoreXY can't share a cycle.
       positive_direction: false

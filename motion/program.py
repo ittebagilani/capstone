@@ -208,6 +208,15 @@ def compile_actions(
         # whole board (CLAUDE.md §11, robot move verification).
         steps.append(GantryMove(table.park[0], table.park[1], config.travel_feed_mm_min, "park"))
 
+    # The travel range is this rig's; the synthetic grid (48 mm squares, tests and dry runs)
+    # belongs to no machine and runs past it.
+    (x0, x1), (y0, y1) = config.x_range_mm, config.y_range_mm
+    for step in steps if table.source != "<synthetic>" else ():
+        if isinstance(step, GantryMove) and not (x0 <= step.x <= x1 and y0 <= step.y <= y1):
+            raise MotionCompileError(
+                f"{step.target} at X{step.x:.1f} Y{step.y:.1f} is outside the gantry's travel "
+                f"(X {x0:g}..{x1:g}, Y {y0:g}..{y1:g}, MotionConfig) — check coordinates.json")
+
     return MotionProgram(
         move_id=move_id or str(uuid4()),
         steps=tuple(steps),

@@ -16,6 +16,7 @@ from typing import AsyncIterator, Awaitable, Callable, Optional
 
 import chess
 
+from backend.diagnose import describe_mismatch, explain_no_match
 from backend.inference import board_to_squares, infer_move
 
 CONFIDENCE_THRESHOLD = 0.90  # provisional — tune after CNN training (INTERFACES.md §7)
@@ -64,10 +65,14 @@ class GameLoop:
         human_color: Optional[chess.Color] = None,
         verify_robot_moves: bool = False,
         scan_log: Optional[Path] = None,
+        robot_moves_by_hand: bool = False,
     ):
         """`verify_robot_moves`: re-scan after every gantry move and route a mismatch to
         RECOVERY. Off by default only because unit-test fakes don't model the robot moving
-        pieces; app.py turns it on. `scan_log`: JSONL file every scan attempt is appended to."""
+        pieces; app.py turns it on. `scan_log`: JSONL file every scan attempt is appended to.
+        `robot_moves_by_hand`: no actuator yet (CXRA_ACTUATOR=sim). The gantry still runs the
+        robot's move, then the human is told to make it by hand and confirm; the confirm
+        checks the board against the stored position like any restore."""
         self.board = board
         self.scan_fn = scan_fn
         self.engine = engine
@@ -75,12 +80,15 @@ class GameLoop:
         self.difficulty = difficulty
         self.human_color = board.turn if human_color is None else human_color
         self.verify_robot_moves = verify_robot_moves
+        self.robot_moves_by_hand = robot_moves_by_hand
         self.scan_log = scan_log
         self.state = GameState.WAITING_HUMAN
         self.prev_squares = board_to_squares(board)
         self._pending_matches: Optional[list[chess.Move]] = None
 
-    def _update(self, message: str) -> dict:
+    def _update(self, message: str, problem_squares: Optional[list[str]] = None) -> dict:
+        """`problem_squares` (additive to INTERFACES.md §6): squares the message is about, for
+        the HMI to outline. Empty unless something is wrong."""
         return {
             "type": "state_update",
             "board_fen": self.board.fen(),
@@ -88,6 +96,7 @@ class GameLoop:
             "message": message,
             "difficulty": self.difficulty,
             "human_color": "white" if self.human_color == chess.WHITE else "black",
+            "problem_squares": problem_squares or [],
         }
 
     def snapshot(self, message: str) -> dict:
@@ -113,6 +122,29 @@ class GameLoop:
         """
         piece = self.board.piece_at(square)
         return "white" if piece.color else "black"
+
+    def _describe_for_hand(self, move: chess.Move) -> str:
+        """The robot's move as instructions for a human, e.g. "take the pawn on d5 off, then
+        move the knight f6 to d5". Called before the move is pushed."""
+        b = self.board
+        name = lambda sq: chess.piece_name(b.piece_at(sq).piece_type)
+        frm, to = chess.square_name(move.from_square), chess.square_name(move.to_square)
+        if b.is_castling(move):
+            kingside = b.is_kingside_castling(move)
+            rank = chess.square_rank(move.to_square)
+            rf = chess.square_name(chess.square(7 if kingside else 0, rank))
+            rt = chess.square_name(chess.square(5 if kingside else 3, rank))
+            return f"castle: king {frm} to {to}, rook {rf} to {rt}"
+        text = f"{name(move.from_square)} {frm} to {to}"
+        if b.is_en_passant(move):
+            cap = chess.square_name(chess.square(chess.square_file(move.to_square),
+                                                 chess.square_rank(move.from_square)))
+            text = f"take the pawn on {cap} off, then move the {text}"
+        elif b.is_capture(move):
+            text = f"take the {name(move.to_square)} on {to} off, then move the {text}"
+        if move.promotion:
+            text += f", and swap it for a {chess.piece_name(move.promotion)}"
+        return text
 
     def _actions_for(self, move: chess.Move) -> list[dict]:
         """Decompose one chess move into gantry/actuator steps (INTERFACES.md §3)."""
@@ -213,10 +245,17 @@ class GameLoop:
             return
 
         if status in ("no_match", "ambiguous"):
+            # Say what the camera saw and why it isn't a move. The HMI replaces the ERROR
+            # message with the RECOVERY one in the same tick, so the detail rides on both.
+            detail, squares = explain_no_match(
+                self.prev_squares, scan["squares"], self.board, scan.get("confidence"),
+                move_or_matches if status == "ambiguous" else None)
+            self._log({"event": "diagnosis", "scan_id": scan.get("scan_id"), "message": detail,
+                       "squares": squares})
             self.state = GameState.ERROR
-            yield self._update("Board doesn't match any legal move")
+            yield self._update(detail, squares)
             self.state = GameState.RECOVERY
-            yield self._update("Restore the board to the last known position and confirm")
+            yield self._update(f"{detail} Fix the board to match the one shown, then confirm.", squares)
             return
 
         if status == "promotion_ambiguous":
@@ -271,6 +310,9 @@ class GameLoop:
             _, wrong = await self._scan_until_matches("restore_check")
             self.state = GameState.WAITING_HUMAN
             if not wrong:
+                if self.board.is_game_over():      # the robot's (hand-made) move ended it
+                    yield self._game_over_update()
+                    return
                 yield self._update("Your turn")
                 return
             async for update in self.play_human_turn():
@@ -284,10 +326,11 @@ class GameLoop:
         moves. Used at game start and after a recovery when it's the robot's turn."""
         self.state = GameState.SCANNING
         yield self._update("Checking the board...")
-        _, wrong = await self._scan_until_matches("sync")
+        scan, wrong = await self._scan_until_matches("sync")
         if wrong:
+            detail, _ = describe_mismatch(self.board, scan["squares"], scan.get("confidence"))
             self.state = GameState.RECOVERY
-            yield self._update(f"{mismatch_message} (check {', '.join(wrong)})")
+            yield self._update(f"{mismatch_message} (check {', '.join(wrong)}): {detail}", wrong)
             return
         if self.board.turn == self.human_color:
             self.state = GameState.WAITING_HUMAN
@@ -315,6 +358,7 @@ class GameLoop:
 
         move = await self.engine.play(self.board)
         actions = self._actions_for(move)
+        hand_text = self._describe_for_hand(move) if self.robot_moves_by_hand else ""
         self.board.push(move)
         self.prev_squares = board_to_squares(self.board)
 
@@ -326,10 +370,22 @@ class GameLoop:
             # The gantry stopped mid-move, so the physical board no longer matches the stored
             # position. Stored state stays authoritative (CLAUDE.md §3.1) and RECOVERY shows
             # it to the human to restore — same path as a failed scan.
+            code = result.get("error") or "unknown"
+            detail = result.get("detail")
+            touched = sorted({a["square"] for a in actions if "square" in a})
             self.state = GameState.ERROR
-            yield self._update(f"Move failed: {result.get('error') or 'unknown'}")
+            yield self._update(f"Move failed: {code}" + (f" — {detail}" if detail else ""), touched)
             self.state = GameState.RECOVERY
-            yield self._update("Restore the board to the displayed position and confirm")
+            yield self._update(
+                f"Robot's move {move.uci()} failed ({detail or code}). Restore the board to the "
+                f"displayed position (check {', '.join(touched)}) and confirm", touched)
+            return
+
+        if self.robot_moves_by_hand:
+            # No actuator: the gantry showed the move, the human makes it. Confirm runs
+            # retry_scan, which checks the board against the stored position.
+            self.state = GameState.RECOVERY
+            yield self._update(f"Robot plays {move.uci()}: {hand_text}. Do it by hand, then confirm")
             return
 
         if self.verify_robot_moves:
@@ -337,12 +393,14 @@ class GameLoop:
             # "illegal move" against the human. Same RECOVERY path as a gantry fault.
             self.state = GameState.SCANNING
             yield self._update("Checking the robot's move...")
-            _, wrong = await self._scan_until_matches("verify_robot")
+            scan, wrong = await self._scan_until_matches("verify_robot")
             if wrong:
+                detail, _ = describe_mismatch(self.board, scan["squares"], scan.get("confidence"))
                 self.state = GameState.ERROR
-                yield self._update(f"Robot move didn't land as expected: {', '.join(wrong)}")
+                yield self._update(f"Robot move didn't land as expected: {', '.join(wrong)}", wrong)
                 self.state = GameState.RECOVERY
-                yield self._update("Fix the board to match the displayed position, then confirm")
+                yield self._update(f"After the robot's {move.uci()}: {detail}. Fix the board to "
+                                   "match the displayed position, then confirm", wrong)
                 return
 
         if self.board.is_game_over():

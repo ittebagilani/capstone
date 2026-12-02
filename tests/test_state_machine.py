@@ -199,3 +199,87 @@ async def test_restore_check_never_accepts_a_wrong_board():
     loop.state = GameState.RECOVERY
     await drain(loop.retry_scan())
     assert loop.state in (GameState.RECOVERY, GameState.ERROR)
+
+
+@pytest.mark.asyncio
+async def test_robot_move_by_hand_asks_then_confirm_checks_the_board(monkeypatch):
+    """No actuator yet (CXRA_ACTUATOR=sim): the gantry runs the move, the human makes it."""
+    monkeypatch.setattr("backend.state.MATCH_WINDOW_S", 0.2)
+    board = chess.Board()
+    physical = vision_after(board, "e2e4")
+    loop = GameLoop(board, physical.scan, FirstLegalMoveEngine(),
+                    verify_robot_moves=True, robot_moves_by_hand=True)
+
+    updates = await drain(loop.play_human_turn())
+    last = updates[-1]
+    assert last["game_state"] == GameState.RECOVERY.value
+    assert "by hand" in last["message"] and "didn't land" not in " ".join(u["message"] for u in updates)
+    assert GameState.ERROR.value not in [u["game_state"] for u in updates]
+
+    # Confirm before moving the piece: still the robot's move to make.
+    updates = await drain(loop.retry_scan())
+    assert updates[-1]["game_state"] == GameState.RECOVERY.value   # not accepted
+
+    physical.set_board(board.copy())          # human makes the robot's move
+    updates = await drain(loop.retry_scan())
+    assert updates[-1]["game_state"] == GameState.WAITING_HUMAN.value
+
+
+@pytest.mark.asyncio
+async def test_hand_instructions_name_captures():
+    board = chess.Board("rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2")
+    loop = GameLoop(board, lambda: None, FirstLegalMoveEngine())
+    text = loop._describe_for_hand(chess.Move.from_uci("e4d5"))
+    assert text == "take the pawn on d5 off, then move the pawn e4 to d5"
+    castle = chess.Board("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1")
+    loop = GameLoop(castle, lambda: None, FirstLegalMoveEngine())
+    assert loop._describe_for_hand(chess.Move.from_uci("e8g8")) == "castle: king e8 to g8, rook h8 to f8"
+
+
+@pytest.mark.asyncio
+async def test_robot_mate_by_hand_ends_the_game_after_confirm():
+    # Fool's mate: white plays g2g4, the "engine" (black) mates with d8h4.
+    class Mate:
+        async def play(self, board, think_time=0.0):
+            return chess.Move.from_uci("d8h4")
+
+    board = chess.Board("rnbqkbnr/pppp1ppp/8/4p3/5P2/8/PPPPP1PP/RNBQKBNR w KQkq - 0 2")
+    physical = vision_after(board, "g2g4")
+    loop = GameLoop(board, physical.scan, Mate(), verify_robot_moves=True, robot_moves_by_hand=True)
+    updates = await drain(loop.play_human_turn())
+    assert updates[-1]["game_state"] == GameState.RECOVERY.value
+    physical.set_board(board.copy())
+    updates = await drain(loop.retry_scan())
+    assert updates[-1]["game_state"] == GameState.IDLE.value and "Game over" in updates[-1]["message"]
+
+
+@pytest.mark.asyncio
+async def test_illegal_move_recovery_says_exactly_what_is_wrong():
+    """The HMI shows the RECOVERY message (it replaces ERROR in the same tick), so the
+    explanation and the squares to outline must be on it, not only on ERROR."""
+    board = chess.Board()
+    seen = board.copy()
+    seen.remove_piece_at(chess.G1)
+    seen.set_piece_at(chess.G3, chess.Piece(chess.KNIGHT, chess.WHITE))  # not a knight move
+    loop = GameLoop(board, FakeVision(seen).scan, FirstLegalMoveEngine())
+
+    updates = await drain(loop.play_human_turn())
+    recovery = updates[-1]
+    assert recovery["game_state"] == GameState.RECOVERY.value
+    assert "knight can't move g1-g3" in recovery["message"] and "f3, h3" in recovery["message"]
+    assert recovery["problem_squares"] == ["g1", "g3"]
+
+
+@pytest.mark.asyncio
+async def test_motion_fault_detail_reaches_the_hmi():
+    board = chess.Board()
+    vision = vision_after(board, "e2e4")
+
+    async def failing_execute(actions):
+        return {"type": "move_complete", "move_id": "m1", "status": "error", "error": "pickup_failed",
+                "detail": "MAG_ON faulted: pickup_failed (step 4/9: actuator MAG_ON, grip e7)"}
+
+    loop = GameLoop(board, vision.scan, FirstLegalMoveEngine(), execute_fn=failing_execute)
+    updates = await drain(loop.play_human_turn())
+    assert "grip e7" in updates[-2]["message"] and "grip e7" in updates[-1]["message"]
+    assert updates[-1]["problem_squares"]  # the squares the failed move touched

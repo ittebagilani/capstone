@@ -27,15 +27,12 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 import gantry
-from motion.calibration import apply_graveyard_marks, build_table, clamp_graveyard, warnings_for
+from motion.calibration import CORNERS, SOFT_X, SOFT_Y, table_from_marks
 from motion.coordinates import DEFAULT_TABLE_PATH, CoordinateTable
 
 ROOT = Path(__file__).resolve().parent.parent
 MARKS_FILE = ROOT / "logs" / "calibration_marks.json"  # survives a restart mid-calibration
-CORNERS = ("h8", "a8", "a1", "h1")
 FEED = 600  # mm/min, gentle: a human is watching the magnet
-#: Soft-limit ranges from firmware/gantry/config.yaml (mpos_mm .. mpos_mm + max_travel_mm).
-SOFT_X, SOFT_Y = (5.0, 455.0), (10.0, 330.0)
 
 app = FastAPI()
 lock = threading.Lock()
@@ -182,29 +179,16 @@ def api_clear_slots():
 
 @app.post("/api/save")
 def api_save():
-    missing = [c for c in CORNERS if c not in marks]
-    if missing:
-        raise HTTPException(400, f"mark {', '.join(missing)} first")
-    # The printed board's split graveyard: 2x8 white beyond the far file, 2x8 black on the
-    # home side. Slots past the soft limits (gantry config) are pulled inside them.
-    data = build_table({c: tuple(marks[c]) for c in CORNERS}, graveyard_columns=2, graveyard_side="both",
-                       method="bilinear from four corner centres, marked in calibrate_ui",
-                       note="split graveyard: 2x8 white beyond the far file, 2x8 black on the home side")
-    try:
-        offsets = apply_graveyard_marks(data, {s: tuple(v) for s, v in marks.get("slots", {}).items()})
-        moved = clamp_graveyard(data, SOFT_X, SOFT_Y)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc))
     try:  # keep the park position across re-calibration
-        data["park"] = json.loads(DEFAULT_TABLE_PATH.read_text()).get("park") or data.get("park")
+        park = json.loads(DEFAULT_TABLE_PATH.read_text()).get("park")
     except (OSError, ValueError):
-        pass
-    if data.get("park") is None:
-        data.pop("park", None)
+        park = None
+    try:
+        data, notes = table_from_marks(marks, park)
+    except ValueError as exc:
+        raise HTTPException(409 if "first" not in str(exc) else 400, str(exc))
     DEFAULT_TABLE_PATH.write_text(json.dumps(data, indent=2) + "\n")
     c = data["coordinates"]
-    notes = warnings_for(data) + ([f"{len(moved)} graveyard slots pulled inside travel"] if moved else [])
-    notes += [f"{c} graveyard shifted {dx:+.1f}, {dy:+.1f} mm" for c, (dx, dy) in offsets.items()]
     return {"written": str(DEFAULT_TABLE_PATH), "square_size_mm": data["square_size_mm"],
             "e4": c["e4"], "d5": c["d5"], "warnings": notes}
 
@@ -261,8 +245,8 @@ table{width:100%;border-collapse:collapse}td{padding:6px 4px;border-top:1px soli
  <div id="saved" class="mute" style="margin-top:8px"></div></div>
 
 <div class="card"><b>Graveyard slots</b>
- <div class="mute">Pick a slot, Go, nudge with the pad above until centred, Mark. Each side's whole strip shifts to match;
- one mark per side is enough. Use the inner column (white_1-8, black_1-8): the outer black column is past the X limit.</div>
+ <div class="mute">Pick a slot, Go, nudge with the pad above until centred, Mark. Each column (1-8 inner, 9-16 outer)
+ shifts to its own marks; a column with no mark follows its colour's other marks. One mark per column is enough.</div>
  <div class="row" style="margin-top:8px"><select id="slot"></select>
   <button onclick="act('/api/goto',{square:document.getElementById('slot').value})">Go</button>
   <button class="pri" onclick="markSlot()">Mark slot</button>

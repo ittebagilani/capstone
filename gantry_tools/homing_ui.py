@@ -169,7 +169,8 @@ class Link:
                 buf = b""
                 # Boot log: a TMC5160 that was unpowered at boot never gets configured and
                 # silently ignores steps while FluidNC counts them (rig, 2026-12-01).
-                threading.Timer(0.5, self._boot_check).start()
+                if not WATCH_ONLY:
+                    threading.Timer(0.5, self._boot_check).start()
             try:
                 chunk = self._read()
             except (OSError, ConnectionError) as exc:
@@ -376,6 +377,14 @@ class TapTransport:
         except HTTPException as exc:
             raise TransportError(str(exc.detail))
 
+    async def write_realtime(self, ch: str) -> None:
+        if self.link.tap is None:
+            raise TransportError("link not open")
+        try:
+            self.link.write(ch.encode("latin-1"))
+        except HTTPException as exc:
+            raise TransportError(str(exc.detail))
+
     async def read_line(self, timeout: float) -> str:
         q = self.link.tap
         if q is None:
@@ -448,8 +457,13 @@ def hold_distance(sx: int, sy: int) -> tuple[float, float]:
     return sx * d, sy * d
 
 
+WATCH_ONLY = False   # --watch: lamps/map only, runs beside the game backend
+
+
 @app.post("/api/cmd")
 def api_cmd(c: Cmd):
+    if WATCH_ONLY:
+        raise HTTPException(403, "watch-only mode (the game backend controls the gantry)")
     k = c.kind
     feed = max(10.0, min(c.feed, 3000.0))
     if k == "verified_home":
@@ -710,7 +724,11 @@ def main() -> int:
     p.add_argument("--port", help="gantry serial device (default: the only one connected)")
     p.add_argument("--host", help="FluidNC over WiFi, e.g. 172.20.10.10")
     p.add_argument("--http-port", type=int, default=8002)
+    p.add_argument("--watch", action="store_true",
+                   help="read-only: only status queries, every button refused. Safe beside the game backend")
     args = p.parse_args()
+    global WATCH_ONLY
+    WATCH_ONLY = args.watch
     link = Link(args.host, args.port)
     link.start()
     print(f"open http://<pi-ip>:{args.http_port}  (Ctrl-C to quit)")

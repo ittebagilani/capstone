@@ -29,6 +29,9 @@ from motion.fluidnc import HALTED_STATES, GantryError
 
 log = logging.getLogger("cxra.motion.homing")
 
+#: Where a successful home leaves the head: mpos_mm of each axis (firmware/gantry/config.yaml).
+HOME_POSE = (5.0, 10.0)
+
 AXES = ("Y", "X")  # the sketch's order: Y first. The X reed only sees its magnet near Y home.
 
 
@@ -42,11 +45,16 @@ class HomingConfig:
     #: Maximum seek per axis before giving up (configured travel + margin).
     max_seek_mm: tuple[tuple[str, float], ...] = (("X", 470.0), ("Y", 345.0))
     #: Release / verify / check steps. Precision only matters in the final check.
-    release_step_mm: float = 1.0
+    release_step_mm: float = 2.0   # was 1.0; release only needs "open", not precision (2026-12-02)
     release_max_mm: float = 40.0   # the sketch's MAX_RELEASE_STEPS (3000 steps = 37.5 mm)
     clearance_mm: float = 2.0      # the sketch's BACKOFF_STEPS (160 steps = 2 mm)
     verify_step_mm: float = 1.0
     check_step_mm: float = 0.5
+    #: Fast lead-ins (2026-12-02, to shorten homing): the creeping phases start this far above
+    #: the point they are looking for instead of crawling the whole way in small steps. Y's reed
+    #: has ~10 mm of hysteresis, so each Y creep used to be 10-20 stop-and-read steps.
+    verify_lead_mm: float = 3.0    # verify re-approach: one jog to found + this, then 1 mm steps
+    check_start_mm: float = 2.0    # zero check: one jog to +this (> tolerance), then 0.5 mm steps
     small_feed: float = 300.0
     #: A reading counts only if this many consecutive status reports agree (the sketch: 20 ms).
     confirm_reads: int = 3
@@ -54,7 +62,16 @@ class HomingConfig:
     #: Max |trigger| in FluidNC's frame after its `$H<axis>` (0 = trigger point by config).
     check_tolerance_mm: float = 1.5
     max_false_triggers: int = 6
-    axis_attempts: int = 2
+    #: FluidNC's own final `$H<axis>` still acts on reed noise: on the rig (2026-12-01) it set
+    #: Y's zero 6-10 mm off in 3 of 7 runs, each caught by the check. 4 tries, ~25 s each.
+    axis_attempts: int = 4
+    #: FluidNC reboots allowed to clear a switch reading stuck closed. Rig, 2026-12-01: the X
+    #: reading stuck again after the first reboot in one run, then homed after the next.
+    max_reboots: int = 3
+    #: Axes whose FluidNC soft limits are switched back on after homing. Not X: its limit is
+    #: checked on the Pi (MotionConfig.x_range_mm), since FluidNC's would forbid the outer
+    #: graveyard column.
+    firmware_soft_limits: tuple[str, ...] = ("Y",)
     #: Absolute tolerance for "the jog has arrived".
     arrive_tol_mm: float = 0.05
 
@@ -163,8 +180,16 @@ class Homer:
             await self._jog(axis, self.cfg.release_step_mm, self.cfg.small_feed)
             moved += self.cfg.release_step_mm
 
-    async def _approach(self, axis: str, step: float, stop_at: float) -> Optional[float]:
-        """Creep toward home; return where the switch closes (held), or None at `stop_at`."""
+    async def _approach(self, axis: str, step: float, stop_at: float,
+                        lead_to: Optional[float] = None) -> Optional[float]:
+        """Creep toward home; return where the switch closes (held), or None at `stop_at`.
+        With `lead_to`, first jog straight there if it is further than one step away: a switch
+        that would have closed above it still reads closed on arrival (it never opens again
+        below its trigger), so the answer is the same, only reported at `lead_to`."""
+        if lead_to is not None:
+            pos = self._pos(await self._report(), axis)
+            if pos - lead_to > step:
+                await self._jog(axis, lead_to - pos, self.cfg.seek_feed)
         while True:
             closed, rep = await self._reads(axis, True)
             if closed:
@@ -183,7 +208,8 @@ class Homer:
             found = await self._seek(axis)
             await self._back_off(axis)
             again = await self._approach(axis, self.cfg.verify_step_mm,
-                                         stop_at=found - self.cfg.verify_step_mm)
+                                         stop_at=found - self.cfg.verify_step_mm,
+                                         lead_to=found + self.cfg.verify_lead_mm)
             if again is not None:
                 self._say(f"{axis}: verified, closes again at {again:.2f}")
                 return again
@@ -211,11 +237,12 @@ class Homer:
             home_pos = self._pos(await self._report(), axis)
             await self._soft(axis, False)             # the check goes below the soft-limit minimum
             at = await self._approach(axis, self.cfg.check_step_mm,
-                                      stop_at=-self.cfg.check_tolerance_mm - self.cfg.check_step_mm)
+                                      stop_at=-self.cfg.check_tolerance_mm - self.cfg.check_step_mm,
+                                      lead_to=self.cfg.check_start_mm)
             await self._release(axis)
             rep = await self._report()
             await self._jog(axis, home_pos - self._pos(rep, axis), self.cfg.small_feed)
-            await self._soft(axis, True)
+            await self._soft(axis, axis in self.cfg.firmware_soft_limits)
             if at is not None and abs(at) <= self.cfg.check_tolerance_mm:
                 self._say(f"{axis}: homed. Switch closes at {at:+.2f} in the homed frame")
                 self.results[axis] = at
@@ -228,8 +255,8 @@ class Homer:
         raise AssertionError("unreachable")
 
     async def home_all(self) -> dict[str, float]:
-        """Y then X. One FluidNC reboot is allowed, for a stale reading; then a fault is raised."""
-        rebooted = False
+        """Y then X. Up to max_reboots FluidNC reboots clear stale readings; then a fault is raised."""
+        reboots = 0
         while True:
             try:
                 for axis in AXES:
@@ -238,9 +265,9 @@ class Homer:
                 self._say(f"homed: {rep['state']} at X {rep['mpos'][0]:.2f} Y {rep['mpos'][1]:.2f}")
                 return dict(self.results)
             except StaleSwitch as exc:
-                if rebooted:
+                if reboots >= self.cfg.max_reboots:
                     raise
-                self._say(f"{exc}; rebooting FluidNC (no motion) and starting over")
+                reboots += 1
+                self._say(f"{exc}; rebooting FluidNC (no motion, {reboots}/{self.cfg.max_reboots}) and starting over")
                 await self.link.restart()
-                rebooted = True
                 self.results.clear()

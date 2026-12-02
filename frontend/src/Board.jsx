@@ -16,7 +16,7 @@ export function parsePlacement(fen) {
   return pieces;
 }
 
-export default function Board({ fen, flipped, changed }) {
+export default function Board({ fen, flipped, changed, problem = new Set() }) {
   const pieces = parsePlacement(fen);
   const ranks = flipped ? [1, 2, 3, 4, 5, 6, 7, 8] : [8, 7, 6, 5, 4, 3, 2, 1];
   const files = flipped ? [...FILES].reverse() : [...FILES];
@@ -31,7 +31,7 @@ export default function Board({ fen, flipped, changed }) {
           return (
             <div
               key={square}
-              className={`sq ${dark ? "dark" : "light"} ${changed.has(square) ? "changed" : ""}`}
+              className={`sq ${dark ? "dark" : "light"} ${changed.has(square) ? "changed" : ""} ${problem.has(square) ? "problem" : ""}`}
               aria-label={square}
             >
               {piece && (

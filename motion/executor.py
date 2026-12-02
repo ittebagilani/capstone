@@ -28,8 +28,15 @@ from motion.program import (
 log = logging.getLogger("cxra.motion")
 
 
-def _envelope(move_id: str, status: str, error: Optional[str] = None) -> dict:
-    return {"type": "move_complete", "move_id": move_id, "status": status, "error": error}
+def _envelope(move_id: str, status: str, error: Optional[str] = None,
+              detail: Optional[str] = None) -> dict:
+    """`detail` (optional, additive to INTERFACES.md §3): plain-language account of a fault —
+    what the controller said, which step, over which square — for the HMI. `error` stays the
+    short machine code."""
+    env = {"type": "move_complete", "move_id": move_id, "status": status, "error": error}
+    if detail:
+        env["detail"] = detail
+    return env
 
 
 class MotionExecutor:
@@ -50,6 +57,9 @@ class MotionExecutor:
         #: One allocator for the whole game, so captures fill the graveyard in order.
         self.allocator = allocator or GraveyardAllocator(table)
         self.homed = False
+        #: Held for a whole move, a homing run, or one bench action (backend/bench.py), so the
+        #: bench page can never drive the machine in the middle of a game move or vice versa.
+        self.op_lock = asyncio.Lock()
 
     def reset(self) -> None:
         """New game: empty the graveyard bookkeeping so slots fill from the first one again."""
@@ -68,6 +78,21 @@ class MotionExecutor:
         await self.gantry.close()
         await self.actuator.close()
 
+    async def ensure_homed(self) -> bool:
+        """Home unless this power-on's home is still valid. True if it homed.
+
+        Valid = homed by this process and FluidNC Idle (a reboot or reset leaves it in Alarm).
+        Jogging from the bench keeps it valid: FluidNC tracks the position.
+        """
+        async with self.op_lock:
+            rep = await self.gantry.report()
+            if self.homed and rep["state"] == "Idle":
+                return False
+            self.homed = False
+            await self.gantry.home()
+            self.homed = True
+            return True
+
     async def execute(self, actions: list[dict], move_id: Optional[str] = None) -> dict:
         """Compile and run one move. Never raises — faults come back in the envelope."""
         try:
@@ -75,12 +100,17 @@ class MotionExecutor:
         except (MotionCompileError, CoordinateError) as exc:
             # A bad action list is a backend bug, not a hardware fault. Log loudly; nothing moved.
             log.error("refusing to execute: %s", exc)
-            return _envelope(move_id or "unknown", "error", "invalid_actions")
+            return _envelope(move_id or "unknown", "error", "invalid_actions",
+                             f"move couldn't be planned, nothing moved: {exc}")
 
         return await self.run(program)
 
     async def run(self, program: MotionProgram) -> dict:
         """Execute an already-compiled program."""
+        async with self.op_lock:
+            return await self._run(program)
+
+    async def _run(self, program: MotionProgram) -> dict:
         if not self.homed:
             log.warning("running a program before homing — coordinates are relative to home")
         # The full listing and its checksum go out per move, pass or fail. When a piece lands
@@ -88,6 +118,9 @@ class MotionExecutor:
         log.info("move %s checksum %s\n%s", program.move_id, program.checksum, program.listing())
 
         for index, step in enumerate(program.steps):
+            what = (f"step {index + 1}/{len(program.steps)}: "
+                    + (f"moving to {step.target}" if isinstance(step, GantryMove)
+                       else f"actuator {step.command}, {step.target}"))
             try:
                 if isinstance(step, GantryMove):
                     await self.gantry.move_and_settle(step.gcode())
@@ -95,12 +128,13 @@ class MotionExecutor:
                     await self.actuator.send(step.command)
             except (GantryError, ActuatorFault) as exc:
                 log.error("move %s failed at step %d (%s): %s", program.move_id, index, step, exc)
-                return _envelope(program.move_id, "error", exc.code)
+                return _envelope(program.move_id, "error", exc.code, f"{exc} ({what})")
             except asyncio.CancelledError:
                 raise
             except OSError as exc:
                 log.error("move %s: link failed at step %d: %s", program.move_id, index, exc)
-                return _envelope(program.move_id, "error", "link_lost")
+                return _envelope(program.move_id, "error", "link_lost",
+                                 f"lost the connection to the {'gantry' if isinstance(step, GantryMove) else 'actuator'}: {exc} ({what})")
 
         return _envelope(program.move_id, "ok")
 

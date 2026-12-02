@@ -172,29 +172,75 @@ def clamp_graveyard(data: dict, x_range: tuple[float, float], y_range: tuple[flo
 
 
 def apply_graveyard_marks(data: dict, slot_marks: dict[str, Point]) -> dict[str, Point]:
-    """Shift each colour's graveyard strip so it matches the slots marked on the machine, in place.
+    """Shift graveyard slots so they match the slots marked on the machine, in place.
 
-    The strips are printed on the board's grid, so spacing is taken from the board and only
-    the offset is measured: per colour, the mean of (marked - predicted) over its marked
-    slots. One mark per side fixes an offset, more average out jog error. Run before
-    `clamp_graveyard`, since the prediction must be the unclamped position.
-    Returns the applied offset per colour.
+    The strips are printed on the board's grid, so spacing along a column is taken from the
+    board and only offsets are measured. Each column (slots 1-8 inner, 9-16 outer) with a mark
+    gets the mean of (marked - predicted) over its own marks; a column without one gets its
+    colour's mean over all marks. Per column because the columns needn't sit exactly one
+    pitch apart (rig, 2026-12-02: the outer black column wanted a nudge the inner one didn't).
+    Run before `clamp_graveyard`, since the prediction must be the unclamped position.
+    Returns the applied offset per colour (all its marks) and per marked column ("black_9-16").
     """
     unknown = sorted(set(slot_marks) - set(data["graveyard"]))
     if unknown:
         raise ValueError(f"unknown graveyard slot(s): {', '.join(unknown)}")
+
+    def column(slot: str) -> str:
+        colour, n = slot.split("_")
+        return f"{colour}_1-8" if int(n) <= 8 else f"{colour}_9-16"
+
+    def mean_offset(slots: list[str]) -> Point:
+        dx = sum(slot_marks[s][0] - data["graveyard"][s][0] for s in slots) / len(slots)
+        dy = sum(slot_marks[s][1] - data["graveyard"][s][1] for s in slots) / len(slots)
+        return (round(dx, 3), round(dy, 3))
+
     offsets: dict[str, Point] = {}
     for colour in ("white", "black"):
         mine = [s for s in slot_marks if s.startswith(colour + "_")]
-        if not mine:
-            continue
-        dx = sum(slot_marks[s][0] - data["graveyard"][s][0] for s in mine) / len(mine)
-        dy = sum(slot_marks[s][1] - data["graveyard"][s][1] for s in mine) / len(mine)
-        for slot, (x, y) in data["graveyard"].items():
-            if slot.startswith(colour + "_"):
-                data["graveyard"][slot] = [round(x + dx, 3), round(y + dy, 3)]
-        offsets[colour] = (round(dx, 3), round(dy, 3))
+        if mine:
+            offsets[colour] = mean_offset(mine)
+    for col in sorted({column(s) for s in slot_marks}):
+        offsets[col] = mean_offset([s for s in slot_marks if column(s) == col])
+
+    moved = {}
+    for slot, (x, y) in data["graveyard"].items():
+        colour = slot.split("_")[0]
+        off = offsets.get(column(slot)) or offsets.get(colour)
+        if off:
+            moved[slot] = [round(x + off[0], 3), round(y + off[1], 3)]
+    data["graveyard"].update(moved)
     if offsets:
         data["calibration"]["graveyard_marks_mm"] = {s: list(v) for s, v in slot_marks.items()}
         data["calibration"]["graveyard_offsets_mm"] = {c: list(v) for c, v in offsets.items()}
     return offsets
+
+
+#: The head's travel: MotionConfig's Pi-side limits (X's FluidNC soft limit is off, see there).
+from motion.config import MotionConfig as _MC
+SOFT_X, SOFT_Y = _MC.x_range_mm, _MC.y_range_mm
+CORNERS = ("h8", "a8", "a1", "h1")
+
+
+def table_from_marks(marks: dict, park: Point | None = None,
+                     method: str = "bilinear from four corner centres, marked in calibrate_ui") -> tuple[dict, list[str]]:
+    """The rig's table from calibration marks ({"a1": [x, y], ..., "slots": {"white_3": [x, y]}}):
+    the printed board's split graveyard (2x8 white beyond the far file, 2x8 black on the home
+    side), shifted onto any marked slots, pulled inside the soft limits. Shared by
+    gantry_tools/calibrate_ui.py and the bench's placement calibration. Returns (data, notes);
+    raises ValueError for a missing corner or bad slot marks. Writes nothing."""
+    missing = [c for c in CORNERS if c not in marks]
+    if missing:
+        raise ValueError(f"mark {', '.join(missing)} first")
+    data = build_table({c: tuple(marks[c]) for c in CORNERS}, graveyard_columns=2, graveyard_side="both",
+                       method=method,
+                       note="split graveyard: 2x8 white beyond the far file, 2x8 black on the home side")
+    offsets = apply_graveyard_marks(data, {s: tuple(v) for s, v in marks.get("slots", {}).items()})
+    moved = clamp_graveyard(data, SOFT_X, SOFT_Y)
+    if park is not None:
+        data["park"] = list(park)
+    else:
+        data.pop("park", None)
+    notes = warnings_for(data) + ([f"{len(moved)} graveyard slots pulled inside travel"] if moved else [])
+    notes += [f"{c} graveyard shifted {dx:+.1f}, {dy:+.1f} mm" for c, (dx, dy) in offsets.items() if "_" in c]
+    return data, notes

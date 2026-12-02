@@ -50,7 +50,12 @@ export default function App() {
 
       <main>
         <section className="board-wrap">
-          <Board fen={fen} flipped={update?.human_color === "black"} changed={changed} />
+          <Board
+            fen={fen}
+            flipped={update?.human_color === "black"}
+            changed={changed}
+            problem={new Set(update?.problem_squares ?? [])}
+          />
         </section>
 
         <section className="panel">
@@ -113,6 +118,7 @@ function Controls({ state, update, send, disabled }) {
         <button className="ghost" disabled={disabled} onClick={() => send({ type: "new_game" })}>
           Abandon and start over
         </button>
+        <SaveLighting send={send} disabled={disabled} abandons />
       </div>
     );
 
@@ -159,7 +165,29 @@ function NewGame({ send, disabled, initial }) {
       >
         Recalibrate camera (empty board)
       </button>
+      <SaveLighting send={send} disabled={disabled} />
     </div>
+  );
+}
+
+// Empty-board reference for the light in the room now (backend: vision/lighting.py).
+function SaveLighting({ send, disabled, abandons = false }) {
+  return (
+    <button
+      className="ghost"
+      disabled={disabled}
+      onClick={() => {
+        const name = prompt(
+          (abandons ? "This ends the current game. " : "") +
+            "Remove ALL pieces first. Name this lighting (e.g. lamps, daylight, dim) — the camera " +
+            "switches to the closest saved lighting by itself during play:",
+          "",
+        );
+        if (name !== null) send({ type: "save_lighting", name: name.trim() || null });
+      }}
+    >
+      Save current lighting (empty board)
+    </button>
   );
 }
 

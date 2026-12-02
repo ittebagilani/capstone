@@ -72,3 +72,26 @@ def test_shadow_on_empty_light_square_is_empty_not_white():
     squares, _ = classify(live.round().astype(np.uint8), ref.round().astype(np.uint8))
     assert squares[sq] == EMPTY
     assert squares[chess.E4] == WHITE and squares[chess.C5] == BLACK
+
+
+def test_parallax_offsets_find_a_piece_leaning_out_of_its_square():
+    """Rig, 2026-12-02: with the camera over ~c7, tall back-rank pieces image half a square
+    toward rank 1 — out of the centre crop. Drawn here as a crown displaced 55 px downward
+    from d2 (toward d1): centre-sampling misses d2 and calls the empty d1 white; sampling
+    with the crop shifted the way geometry.lean_offsets shifts it reads d2 correctly."""
+    from vision.geometry import CameraPose, lean_offsets
+
+    ref = _render({})
+    live = _render({})
+    sq = chess.D2
+    cx, cy = chess.square_file(sq) * CELL + CELL // 2, (7 - chess.square_rank(sq)) * CELL + CELL // 2
+    cv2.circle(live, (cx, cy + 55), int(CELL * 0.35), WHITE_PIECE, -1)  # crown leaning toward d1
+    live, ref = live.round().astype(np.uint8), ref.round().astype(np.uint8)
+
+    plain, _ = classify(live, ref)
+    pose = CameraPose(nadir_mm=(2.5 * 35, 6.5 * 35), height_mm=650)  # camera over c7
+    offsets = lean_offsets(pose, lift_mm=50)
+    assert 35 < offsets[sq][1] < 50  # d2's crop moves down the image, toward rank 1
+    shifted, _ = classify(live, ref, offsets)
+    assert shifted[sq] == WHITE and shifted[chess.D1] == EMPTY
+    assert plain[sq] != WHITE or plain[chess.D1] != EMPTY  # what went wrong before

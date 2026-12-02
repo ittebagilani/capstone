@@ -277,3 +277,25 @@ def test_unknown_piece_is_rejected_before_movement():
     with pytest.raises(MotionCompileError):
         compile_actions([{"action": "pick_up", "square": "e2", "piece": "x"},
                          {"action": "place", "square": "e4"}], TABLE)
+
+
+def _rig_table(black_x: float) -> CoordinateTable:
+    """35 mm board whose one graveyard slot is the outer black column (0 = X switch trigger)."""
+    t = CoordinateTable.synthetic(square_size_mm=35.0, origin_mm=(82.0, 30.0))
+    return CoordinateTable(35.0, t._coordinates, {"black_9": (black_x, 271.0)}, source="rig.json")
+
+
+CAPTURE = [{"action": "pick_up", "square": "e4"}, {"action": "move_to_graveyard"},
+           {"action": "pick_up", "square": "e2"}, {"action": "place", "square": "e4"}]
+
+
+def test_outer_black_graveyard_column_is_inside_travel():
+    """Rig, 2026-12-02: the outer black column sits past the X switch (about -6) and the
+    head reaches it. That is why X's limit is checked on the Pi, not in FluidNC."""
+    program = compile_actions(CAPTURE, _rig_table(-6.2))
+    assert any(m.target == "graveyard:black_9" and m.x == -6.2 for m in moves(program))
+
+
+def test_move_outside_travel_is_rejected_before_anything_runs():
+    with pytest.raises(MotionCompileError, match="black_9 at X-20.0 .* outside the gantry's travel"):
+        compile_actions(CAPTURE, _rig_table(-20.0))

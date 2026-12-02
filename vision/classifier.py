@@ -13,8 +13,12 @@ from vision.squares import slice_squares
 
 EMPTY, WHITE, BLACK = "empty", "white", "black"
 
-PIXEL_DIFF = 30.0    # per-pixel colour distance from reference that counts as "changed".
-                     # Empty-board frame-to-frame noise measured at ~2.5 (Oct 22).
+PIXEL_DIFF = 22.0    # per-pixel colour distance from reference that counts as "changed".
+                     # Empty-board frame-to-frame noise measured at ~2.5 (Oct 22). Was 30 until
+                     # Dec 2: a white queen on light d1 only differs by ~20, so 14/14 start-position
+                     # frames read d1 empty. Those frames, changed-pixel fraction (cut at 0.20):
+                     #   at 20: empty squares <= 0.06, occupied >= 0.45; at 30: 0.03 vs 0.12.
+                     # Re-check with evaluate.py if pieces or lighting change.
 OCCUPIED_FRAC = 0.20  # fraction of a square's changed pixels above which it's occupied
 WHITE_RATIO = 0.60    # changed-pixel brightness / local light-square brightness above which
                       # the piece is white. Dark squares sit ~0.75, black pieces should be far below.
@@ -53,17 +57,30 @@ def _margin_confidence(value: float, threshold: float, span: float) -> float:
     return 0.5 + 0.5 * min(1.0, abs(value - threshold) / span)
 
 
-def classify(live: np.ndarray, ref: np.ndarray) -> tuple[list[str], list[float]]:
+def classify(live: np.ndarray, ref: np.ndarray,
+             offsets: list[tuple[int, int]] | None = None) -> tuple[list[str], list[float]]:
     """(squares, confidence) for one warped BGR frame against the warped empty reference.
-    Both lists are 64 long, a1-row-major."""
-    live = _gain_matched(live, ref)
+    Both lists are 64 long, a1-row-major. `offsets`: per-square crop shift toward where the
+    piece's body appears (vision/geometry.lean_offsets); None samples square centres.
+
+    Only a global gain is matched. Dec 2: fitting a brightness gradient from the empty squares
+    was tried and dropped — the daylight drift near the h-file isn't planar, and the honest
+    gain made a white queen on light d1 vanish (it differs from the empty square by ~14). A
+    reference captured under the current light (vision/lighting.py) is the fix for drift."""
     ref_f = ref.astype(np.float32)
-    live_sq, ref_sq = slice_squares(live), slice_squares(ref_f)
+    return _classify_gained(_gain_matched(live.astype(np.float32), ref_f), ref_f, offsets)
+
+
+def _classify_gained(live: np.ndarray, ref_f: np.ndarray,
+                     offsets: list[tuple[int, int]] | None) -> tuple[list[str], list[float]]:
+    """One classification pass over a frame already brightness-matched to the reference."""
+    live_sq, ref_sq = slice_squares(live, offsets=offsets), slice_squares(ref_f, offsets=offsets)
 
     def lum(img: np.ndarray) -> np.ndarray:
         return img @ np.float32([0.114, 0.587, 0.299])  # BGR -> luma
 
-    light_level = _local_light_level([float(lum(s).mean()) for s in ref_sq])
+    # Light level from the unshifted squares: a shifted crop can clip a neighbouring dark square.
+    light_level = _local_light_level([float(lum(s).mean()) for s in slice_squares(ref_f)])
 
     squares, confidence = [], []
     for i, (lv, rf) in enumerate(zip(live_sq, ref_sq)):
@@ -75,7 +92,10 @@ def classify(live: np.ndarray, ref: np.ndarray) -> tuple[list[str], list[float]]
             confidence.append(occ_conf)
             continue
 
-        ratio = float(lum(lv)[changed].mean()) / max(light_level[i], 1.0)
+        # Median, not mean: black pieces carry a bright steel nut on the crown. Rig, Dec 2:
+        # the nut (18% of d5's changed pixels) lifted a black pawn's mean to 0.62 -> "white";
+        # median 0.55. Same frames: white pieces >= 0.99, black <= 0.555 on the median.
+        ratio = float(np.median(lum(lv)[changed])) / max(light_level[i], 1.0)
         if ratio > WHITE_RATIO:
             brighten = float(np.percentile(lum(lv), 90)) / max(float(lum(rf).mean()), 1.0)
             if brighten < WHITE_MIN_BRIGHTEN:

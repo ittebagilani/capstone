@@ -18,6 +18,12 @@ class LineTransport(Protocol):
 
     async def write_line(self, line: str) -> None: ...
 
+    async def write_realtime(self, ch: str) -> None:
+        """One real-time byte (FluidNC `?`, Ctrl-X, 0x85), no newline. The newline matters:
+        FluidNC answers an empty line with `ok`, so `?\\n` leaves a stray `ok` that the next
+        command takes as its own acknowledgement (rig, 2026-12-01)."""
+        ...
+
     async def read_line(self, timeout: float) -> str:
         """One line, `\\r\\n` stripped. Raises `asyncio.TimeoutError` if none arrives."""
         ...
@@ -64,6 +70,13 @@ class SerialLineTransport:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, self._serial.write, (line + "\n").encode())
 
+    async def write_realtime(self, ch: str) -> None:
+        if self._serial is None:
+            raise TransportError(f"{self.port} is not open")
+        async with self._lock:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, self._serial.write, ch.encode("latin-1"))
+
     async def read_line(self, timeout: float) -> str:
         if self._serial is None:
             raise TransportError(f"{self.port} is not open")
@@ -108,6 +121,12 @@ class TelnetLineTransport:
         if self._writer is None:
             raise TransportError(f"{self.host}:{self.port} is not open")
         self._writer.write((line + "\n").encode())
+        await self._writer.drain()
+
+    async def write_realtime(self, ch: str) -> None:
+        if self._writer is None:
+            raise TransportError(f"{self.host}:{self.port} is not open")
+        self._writer.write(ch.encode("latin-1"))
         await self._writer.drain()
 
     async def read_line(self, timeout: float) -> str:
