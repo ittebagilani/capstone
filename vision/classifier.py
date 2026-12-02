@@ -20,8 +20,10 @@ PIXEL_DIFF = 22.0    # per-pixel colour distance from reference that counts as "
                      #   at 20: empty squares <= 0.06, occupied >= 0.45; at 30: 0.03 vs 0.12.
                      # Re-check with evaluate.py if pieces or lighting change.
 OCCUPIED_FRAC = 0.20  # fraction of a square's changed pixels above which it's occupied
-WHITE_RATIO = 0.60    # changed-pixel brightness / local light-square brightness above which
-                      # the piece is white. Dark squares sit ~0.75, black pieces should be far below.
+WHITE_RATIO = 0.52    # darkest-10% changed-pixel brightness / local light-square brightness
+                      # above which the square isn't a black piece (then white, or a shadow:
+                      # WHITE_MIN_BRIGHTEN decides). Rig, Dec 2 evening, 478 pieces: black <= 0.39,
+                      # white >= 0.66; shadows on empty squares 0.62-0.66.
 WHITE_MIN_BRIGHTEN = 1.04  # a "white" square's brightest 10% / its own empty reference must reach
                       # this. A white piece always brightens part of its square; a shadow only
                       # darkens it. Rig, 2026-11-30 (starting position + 2 moves): white pieces
@@ -92,10 +94,13 @@ def _classify_gained(live: np.ndarray, ref_f: np.ndarray,
             confidence.append(occ_conf)
             continue
 
-        # Median, not mean: black pieces carry a bright steel nut on the crown. Rig, Dec 2:
-        # the nut (18% of d5's changed pixels) lifted a black pawn's mean to 0.62 -> "white";
-        # median 0.55. Same frames: white pieces >= 0.99, black <= 0.555 on the median.
-        ratio = float(np.median(lum(lv)[changed])) / max(light_level[i], 1.0)
+        # The darkest tenth of the changed pixels, not the mean or median. A black piece always
+        # has a truly dark body; its bright steel nut and pale shadow edge lift the middle of the
+        # distribution, never the bottom. Rig, Dec 2: a black pawn on light d5 had median
+        # 0.59-0.61 against the old 0.60 median cut and read "white", then "empty" by the shadow
+        # rule; its darkest tenth 0.39. A shadow darkens evenly (darkest tenth >= 0.62), so it
+        # still goes to the shadow rule below rather than reading "black".
+        ratio = float(np.percentile(lum(lv)[changed], 10)) / max(light_level[i], 1.0)
         if ratio > WHITE_RATIO:
             brighten = float(np.percentile(lum(lv), 90)) / max(float(lum(rf).mean()), 1.0)
             if brighten < WHITE_MIN_BRIGHTEN:

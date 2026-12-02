@@ -95,3 +95,20 @@ def test_parallax_offsets_find_a_piece_leaning_out_of_its_square():
     shifted, _ = classify(live, ref, offsets)
     assert shifted[sq] == WHITE and shifted[chess.D1] == EMPTY
     assert plain[sq] != WHITE or plain[chess.D1] != EMPTY  # what went wrong before
+
+
+def test_black_pawn_with_pale_shadow_and_bright_nut_on_light_square_is_black():
+    """Rig, 2026-12-02 evening: a black pawn on light d5 read empty. Its pale shadow and steel
+    nut filled most of the changed pixels, the median sat on the old cut, it went down the
+    white branch and the shadow rule called it empty. Its darkest pixels are still black."""
+    ref = _render({})
+    live = _render({})
+    sq = chess.D5
+    cx, cy = chess.square_file(sq) * CELL + CELL // 2, (7 - chess.square_rank(sq)) * CELL + CELL // 2
+    shadow = np.zeros(live.shape[:2], np.uint8)
+    cv2.circle(shadow, (cx, cy), int(CELL * 0.48), 1, -1)
+    live[shadow == 1] *= 0.70                                        # pale shadow, most of the square
+    cv2.circle(live, (cx, cy), int(CELL * 0.22), BLACK_PIECE, -1)    # small dark body
+    cv2.circle(live, (cx, cy), int(CELL * 0.08), (230, 230, 235), -1)  # bright nut on top
+    squares, _ = classify(live.round().astype(np.uint8), ref.round().astype(np.uint8))
+    assert squares[sq] == BLACK
