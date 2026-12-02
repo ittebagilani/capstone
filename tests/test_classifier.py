@@ -112,3 +112,19 @@ def test_black_pawn_with_pale_shadow_and_bright_nut_on_light_square_is_black():
     cv2.circle(live, (cx, cy), int(CELL * 0.08), (230, 230, 235), -1)  # bright nut on top
     squares, _ = classify(live.round().astype(np.uint8), ref.round().astype(np.uint8))
     assert squares[sq] == BLACK
+
+
+def test_scattered_grain_speckle_on_empty_dark_square_is_empty():
+    """Rig, 2026-12-02 evening: wood grain on dark f2 flickered past PIXEL_DIFF in scattered
+    dots over ~28% of the square and it read as a white piece. A piece is one solid blob."""
+    ref = _render({})
+    live = _render({"e4": WHITE_PIECE, "c5": BLACK_PIECE})
+    sq = chess.F2
+    y0, x0 = (7 - chess.square_rank(sq)) * CELL, chess.square_file(sq) * CELL
+    rng = np.random.default_rng(0)
+    dots = rng.random((CELL, CELL)) < 0.35                       # isolated single-pixel specks
+    patch = live[y0:y0 + CELL, x0:x0 + CELL]
+    patch[dots] = np.clip(patch[dots] + 60, 0, 255)              # bright grain glints
+    squares, _ = classify(live.round().astype(np.uint8), ref.round().astype(np.uint8))
+    assert squares[sq] == EMPTY
+    assert squares[chess.E4] == WHITE and squares[chess.C5] == BLACK

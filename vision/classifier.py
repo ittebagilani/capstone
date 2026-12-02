@@ -19,6 +19,12 @@ PIXEL_DIFF = 22.0    # per-pixel colour distance from reference that counts as "
                      # frames read d1 empty. Those frames, changed-pixel fraction (cut at 0.20):
                      #   at 20: empty squares <= 0.06, occupied >= 0.45; at 30: 0.03 vs 0.12.
                      # Re-check with evaluate.py if pieces or lighting change.
+SPECKLE_PX = 5        # changed-pixel specks narrower than this (px) are dropped before counting.
+                      # Rig, Dec 2 evening: under the room light the dark squares' grain flickers
+                      # past PIXEL_DIFF in scattered dots; empty f2 hit 0.28 changed and read
+                      # "white" in 10/10 frames (lighting_f). Opening 5: 2/10; a piece is one
+                      # solid blob. Weakest real piece (rook on dark h1) 0.33 -> 0.29; 7 px would
+                      # take it to 0.24, too close to OCCUPIED_FRAC.
 OCCUPIED_FRAC = 0.20  # fraction of a square's changed pixels above which it's occupied
 WHITE_RATIO = 0.52    # darkest-10% changed-pixel brightness / local light-square brightness
                       # above which the square isn't a black piece (then white, or a shadow:
@@ -87,6 +93,9 @@ def _classify_gained(live: np.ndarray, ref_f: np.ndarray,
     squares, confidence = [], []
     for i, (lv, rf) in enumerate(zip(live_sq, ref_sq)):
         changed = np.linalg.norm(lv - rf, axis=2) > PIXEL_DIFF
+        if SPECKLE_PX:
+            changed = cv2.morphologyEx(changed.astype(np.uint8), cv2.MORPH_OPEN,
+                                       np.ones((SPECKLE_PX, SPECKLE_PX), np.uint8)).astype(bool)
         frac = float(changed.mean())
         occ_conf = _margin_confidence(frac, OCCUPIED_FRAC, OCCUPIED_FRAC)
         if frac <= OCCUPIED_FRAC:
