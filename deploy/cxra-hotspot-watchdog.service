@@ -1,0 +1,12 @@
+[Unit]
+Description=CXRA: keep the Pi on the itteba hotspot
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+ExecStart=/home/ittsy/capstone/deploy/hotspot-watchdog.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
