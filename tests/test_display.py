@@ -236,3 +236,44 @@ def test_every_real_game_update_plans_without_error():
     assert seen[:2] == [Screen.SCANNING, Screen.HUMAN_TURN]
     assert seen.count(Screen.CAUTION) == 2 and seen.count(Screen.ROBOT_MOVE) == 2
     assert seen.count(Screen.HUMAN_MOVE) == 2
+
+
+def test_button_line_reaches_callback_and_replies_still_match():
+    """ESP32 sends BUTTON unprompted, between replies; send() must still get its own OK."""
+    srv = socket.create_server(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+
+    def esp():
+        conn, _ = srv.accept()
+        with conn:
+            buf = b""
+            while b"\n" not in buf:
+                buf += conn.recv(256)
+            conn.sendall(b"OK\nBUTTON\n")          # reply, then a press
+            buf = b""
+            while b"\n" not in buf:
+                buf += conn.recv(256)
+            conn.sendall(b"BUTTON\nOK\n")          # a press arriving before the reply
+            time.sleep(0.2)
+
+    threading.Thread(target=esp, daemon=True).start()
+    presses = []
+    link = ScreenLink("127.0.0.1", port, timeout=1.0)
+    link.on_button = lambda: presses.append(1)
+    link.send("SCREEN START")
+    link.send("SCREEN CAUTION")
+    time.sleep(0.1)
+    link.close()
+    srv.close()
+    assert len(presses) == 2
+
+
+def test_button_means_the_hmi_main_action():
+    from backend.app import button_action
+    from backend.state import GameState
+    assert button_action(GameState.WAITING_HUMAN) == {"type": "attempt_move"}
+    assert button_action(GameState.RECOVERY) == {"type": "recovery_confirm"}
+    assert button_action(GameState.IDLE) == {"type": "new_game"}
+    for busy in (GameState.SCANNING, GameState.THINKING, GameState.EXECUTING,
+                 GameState.PAUSE_FOR_PROMOTION, GameState.ERROR):
+        assert button_action(busy) is None

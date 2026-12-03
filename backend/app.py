@@ -13,8 +13,8 @@ Inbound message types:
                                                  (vision/lighting.py; scan() picks the best fit)
   {"type": "debug_move", "uci": "e2e4"}        - fake vision only: "physically" play a move
 
-`attempt_move` is the provisional "human is done" trigger — HMI button now, a physical
-button later; how that's triggered is still open in INTERFACES.md.
+The table push button (on the TFT ESP32, CXRA_TFT) sends the same messages: attempt_move
+in waiting_human, recovery_confirm in recovery, new_game when idle (see button_action).
 
 Env: CXRA_VISION=fake|real (default fake), CXRA_MOTION (see motion/factory.py),
 CXRA_SCAN_LOG (default logs/scans.jsonl). Serves the built HMI from frontend/dist at /.
@@ -41,6 +41,7 @@ from motion.factory import build_executor
 # move's G-code listing, scan confidences) is silently dropped.
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(levelname)s: %(message)s")
 logging.getLogger("cxra").setLevel(logging.INFO)
+log = logging.getLogger("cxra.app")
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = ROOT / "frontend" / "dist"
@@ -56,6 +57,8 @@ panel = build_panel()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await engine.start()
+    event_loop = asyncio.get_running_loop()
+    panel.on_button = lambda: event_loop.call_soon_threadsafe(_on_button)  # TFT reader thread
     panel.start()
     # Connect only; homing waits for New game (or the bench's Home button). A homing fault
     # at boot used to kill the whole server, taking the HMI and the bench page down with it.
@@ -140,9 +143,28 @@ async def ws_endpoint(websocket: WebSocket):
         async for update in updates:
             await send(update)
 
+    # HMI messages and table-button presses share one queue, so they're handled one at a
+    # time exactly as before. The button drives the newest session (the HMI open last).
+    inbox: asyncio.Queue = asyncio.Queue()
+    target = (inbox, loop)
+    _button_targets.append(target)
+
+    async def receive():
+        try:
+            while True:
+                inbox.put_nowait(await websocket.receive_json())
+        except WebSocketDisconnect:
+            inbox.put_nowait(None)
+        except Exception:
+            inbox.put_nowait(None)
+            raise
+
+    receiver = asyncio.create_task(receive())
     try:
         while True:
-            msg = await websocket.receive_json()
+            msg = await inbox.get()
+            if msg is None:
+                break
             msg_type = msg.get("type")
 
             if msg_type == "new_game":
@@ -172,6 +194,46 @@ async def ws_endpoint(websocket: WebSocket):
                 await stream(_debug_move(fake, loop, msg.get("uci", "")))
     except WebSocketDisconnect:
         pass
+    finally:
+        receiver.cancel()
+        _button_targets.remove(target)
+
+
+#: (inbox, GameLoop) per open HMI session; the table button acts on the last one.
+_button_targets: list[tuple[asyncio.Queue, GameLoop]] = []
+
+
+def button_action(state: GameState) -> dict | None:
+    """What the table push button means right now: the HMI's main button for that state.
+    Busy states (scanning / thinking / executing) and promotion (needs a piece choice on
+    the HMI) ignore it."""
+    if state == GameState.WAITING_HUMAN:
+        return {"type": "attempt_move"}
+    if state == GameState.RECOVERY:
+        return {"type": "recovery_confirm"}
+    if state == GameState.IDLE:
+        return {"type": "new_game"}   # white, current difficulty
+    return None
+
+
+BUTTON_LOCKOUT_S = 1.0   # a double press must not queue the same action twice
+_last_press = 0.0
+
+
+def _on_button() -> None:
+    global _last_press
+    now = asyncio.get_running_loop().time()
+    if now - _last_press < BUTTON_LOCKOUT_S:
+        return
+    _last_press = now
+    if not _button_targets:
+        log.info("Table button pressed with no HMI open; ignored")
+        return
+    inbox, loop = _button_targets[-1]
+    msg = button_action(loop.state)
+    log.info("Table button in %s -> %s", loop.state.value, msg and msg["type"])
+    if msg is not None:
+        inbox.put_nowait(msg)
 
 
 async def _home_for_game(send, loop: GameLoop) -> bool:

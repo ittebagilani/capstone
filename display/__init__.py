@@ -8,14 +8,18 @@ The event loop never waits on the display or the network.
 Env CXRA_TFT: the ESP32's host (172.20.10.12 on the hotspot), or off (default). A dead
 link is retried every RETRY_S and the current screen re-sent on reconnect; the game never
 waits for it.
+
+The ESP32's push button comes back on the same socket as `BUTTON`; set `panel.on_button`
+(backend/app.py routes it to the active HMI session as that state's main action).
 """
 import logging
 import os
+import queue
 import socket
 import threading
 import time
 from collections import deque
-from typing import Optional
+from typing import Callable, Optional
 
 from display.planner import Planner
 from display.screens import Frame, Screen, to_line
@@ -27,39 +31,71 @@ HEARTBEAT_S = 3.0   # re-send the current screen this often (no redraw on the ES
 
 
 class ScreenLink:
-    """Blocking line client for the display ESP32. send() raises OSError on any failure and
-    drops the socket, so the next send() reconnects."""
+    """Line client for the display ESP32. send() raises OSError on any failure and drops the
+    socket, so the next send() reconnects (the Panel heartbeat does that within HEARTBEAT_S).
+
+    A reader thread per connection splits what the ESP32 sends: `BUTTON` (the push button,
+    any time) goes to `on_button`; everything else is the reply to the pending send()."""
 
     def __init__(self, host: str, port: int = 23, timeout: float = 1.5):
         self.host, self.port, self.timeout = host, port, timeout
+        self.on_button: Callable[[], None] = lambda: None
         self._sock: Optional[socket.socket] = None
-        self._rx = b""
+        self._replies: "queue.Queue[str]" = queue.Queue()
 
     def send(self, line: str) -> None:
         try:
             if self._sock is None:
-                self._sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-                self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                self._rx = b""
+                self._connect()
             self._sock.sendall((line + "\n").encode())
-            reply = self._read_line()
+            try:
+                reply = self._replies.get(timeout=self.timeout)
+            except queue.Empty:
+                raise TimeoutError(f"no reply from display to {line!r}") from None
+            if reply == "":
+                raise ConnectionError("display closed the connection")
         except OSError:
             self.close()
             raise
         if reply != "OK":
             raise OSError(f"display replied {reply!r} to {line!r}")
 
-    def _read_line(self) -> str:
-        while b"\n" not in self._rx:
-            chunk = self._sock.recv(256)
-            if not chunk:
-                raise ConnectionError("display closed the connection")
-            self._rx += chunk
-        line, _, self._rx = self._rx.partition(b"\n")
-        return line.decode(errors="replace").strip()
+    def _connect(self) -> None:
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(None)
+        self._sock, self._replies = sock, queue.Queue()   # fresh queue: no stale replies
+        threading.Thread(target=self._read, args=(sock, self._replies),
+                         name="tft-rx", daemon=True).start()
+
+    def _read(self, sock: socket.socket, replies: "queue.Queue[str]") -> None:
+        buf = b""
+        try:
+            while True:
+                chunk = sock.recv(256)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    raw, _, buf = buf.partition(b"\n")
+                    line = raw.decode(errors="replace").strip()
+                    if line == "BUTTON":
+                        try:
+                            self.on_button()
+                        except Exception:
+                            log.exception("TFT: button handler failed")
+                    elif line:
+                        replies.put(line)
+        except OSError:
+            pass
+        replies.put("")   # wakes a waiting send(): connection gone
 
     def close(self) -> None:
         if self._sock is not None:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 self._sock.close()
             finally:
@@ -82,6 +118,16 @@ class Panel:
         self._thread = None
         self._current: Optional[Frame] = None   # last frame we tried to show
         self._link_ok = True
+
+    @property
+    def on_button(self):
+        return getattr(self.link, "on_button", None)
+
+    @on_button.setter
+    def on_button(self, fn: Callable[[], None]) -> None:
+        """Called on the link's reader thread when the push button is pressed."""
+        if hasattr(self.link, "on_button"):
+            self.link.on_button = fn
 
     def start(self) -> None:
         self._running = True
@@ -160,6 +206,7 @@ class Panel:
 
 
 class NullPanel:
+    on_button = None
     def start(self) -> None: ...
     def post(self, update: dict) -> None: ...
     def close(self) -> None: ...

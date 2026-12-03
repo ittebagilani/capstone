@@ -8,6 +8,8 @@
 //
 //   SCREEN <NAME>[|field|field|field]   ->  OK            (ERR:<reason> if unknown)
 //   PING                                ->  OK
+//   (ESP32 -> Pi, unprompted)  BUTTON   when the push button is pressed. The Pi decides what
+//                                       it means from the game state (backend/app.py).
 //
 //   START                 HUMAN_TURN|WHITE        SCANNING|PLAYER|Checking board...
 //   HUMAN_MOVE|E2 > E4|White pawn                 THINKING|BLACK
@@ -38,6 +40,7 @@
 #define TFT_RST 4
 #define TFT_SCLK 18
 #define TFT_MOSI 23
+#define BUTTON_PIN 27          // encoder push switch, to GND (internal pull-up)
 
 const IPAddress LOCAL_IP(172, 20, 10, 12);
 const IPAddress GATEWAY(172, 20, 10, 1);
@@ -93,13 +96,13 @@ bool drawScreen(const String& name){
     center("AUTOMATED CHESS",73,1,BROWN);
     center("SYSTEM",84,1,BROWN);
     tft.fillRoundRect(22,99,116,16,4,ESPRESSO);
-    center("START ON HMI",103,1,CREAM);
+    center("PRESS TO START",103,1,CREAM);
     return true;
   }
   tft.fillScreen(BG);
   if(name=="HUMAN_TURN"){
     header("PLAYER | "+orDefault(f[0],"WHITE"),GREEN); center("YOUR TURN",37,2,GREEN);
-    center("Make your move",65,1,WHITE); buttonBox("CONFIRM ON HMI",GREEN);
+    center("Make your move",65,1,WHITE); buttonBox("PRESS WHEN DONE",GREEN);
   } else if(name=="SCANNING"){
     bool robot=f[0]=="ROBOT"; uint16_t c=robot?BLUE:GREEN;
     header(robot?"ROBOT MOVE":"PLAYER MOVE",c); center("SCANNING",43,2,WHITE);
@@ -119,19 +122,19 @@ bool drawScreen(const String& name){
   } else if(name=="HAND_MOVE"){
     header("ROBOT MOVE | BY HAND",BLUE); center(f[0],34,2,WHITE);
     center(f[1],58,1,MUTED); center("Move it for the robot",72,1,WHITE);
-    buttonBox("THEN CONFIRM ON HMI",BLUE);
+    buttonBox("THEN PRESS BUTTON",BLUE);
   } else if(name=="PROMOTION"){
     header("PROMOTION",AMBER); center("PROMOTE",37,2,AMBER);
     center("Place your new piece",65,1,WHITE); buttonBox("PICK IT ON HMI",AMBER);
   } else if(name=="FAULT"){
     header(orDefault(f[0],"MOVE ERROR"),RED); center(orDefault(f[1],"INVALID MOVE"),39,2,RED);
-    center(orDefault(f[2],"Correct your move"),65,1,WHITE); buttonBox("CONFIRM ON HMI",RED);
+    center(orDefault(f[2],"Correct your move"),65,1,WHITE); buttonBox("FIX, THEN PRESS",RED);
   } else if(name=="SETUP"){
     header("BOARD CHECK",AMBER); center(orDefault(f[0],"SET UP BOARD"),37,2,AMBER);
-    center(f[1],65,1,WHITE); buttonBox("CONFIRM ON HMI",AMBER);
+    center(f[1],65,1,WHITE); buttonBox("FIX, THEN PRESS",AMBER);
   } else if(name=="GAME_END"){
     header("GAME OVER",AMBER); center(orDefault(f[0],"CHECKMATE"),34,2,AMBER);
-    center(f[1],64,2,WHITE); buttonBox("NEW GAME ON HMI",CYAN);
+    center(f[1],64,2,WHITE); buttonBox("PRESS: NEW GAME",CYAN);
   } else {
     return false;
   }
@@ -170,6 +173,16 @@ void pump(Stream& s,String& buf){
 
 String serialBuf="";
 
+// ---------- push button (debounce from the demo sketch) ----------
+bool rawButton=HIGH, stableButton=HIGH;
+uint32_t buttonChanged=0;
+bool readPress(){
+  bool raw=digitalRead(BUTTON_PIN);
+  if(raw!=rawButton){rawButton=raw;buttonChanged=millis();}
+  if(raw!=stableButton && millis()-buttonChanged>=35){stableButton=raw;return stableButton==LOW;}
+  return false;
+}
+
 #if WIFI_ENABLED
 WiFiServer server(TCP_PORT);
 WiFiClient client;
@@ -206,6 +219,8 @@ void serviceWifi(){
 
 void setup(){
   Serial.begin(115200);
+  pinMode(BUTTON_PIN,INPUT_PULLUP);
+  rawButton=stableButton=digitalRead(BUTTON_PIN);
   SPI.begin(TFT_SCLK,-1,TFT_MOSI,TFT_CS);
   tft.initR(INITR_BLACKTAB); tft.setRotation(1); tft.setTextWrap(false);
   drawScreen("START");
@@ -220,4 +235,10 @@ void loop(){
 #if WIFI_ENABLED
   serviceWifi();
 #endif
+  if(readPress()){
+    Serial.println("BUTTON");
+#if WIFI_ENABLED
+    if(client && client.connected()) client.println("BUTTON");
+#endif
+  }
 }
